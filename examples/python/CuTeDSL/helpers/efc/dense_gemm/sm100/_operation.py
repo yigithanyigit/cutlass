@@ -362,12 +362,12 @@ class _DenseGemmEFCJIT(common_efc.EFC.JIT):
         pipeline stage numbers."""
         self.smem_size_of_read_tensors = 0
         self.smem_size_of_written_tensors = 0
-        # Fixed (non-staged) reduce-scratch SMEM: one slot per epi
-        # warp per reduce destination.  Accumulated separately from
+        # Fixed (non-staged) SMEM: the reduce scratch and the vectors
+        # loaded once per tile.  Accumulated separately from
         # the per-stage read / written totals because it does not
         # multiply by a pipeline stage count -- see
         # ``compute_stages`` for how it folds into the budget.
-        self.smem_size_of_reduce_tensors = 0
+        self.smem_size_of_tile_buffers = 0
 
         def f(tensor, tensor_name, attributes):
             if not attributes.is_staged:
@@ -400,52 +400,33 @@ class _DenseGemmEFCJIT(common_efc.EFC.JIT):
 
         self.foreach_non_degenerate_tensor(f)
 
-        # Reduce destinations are degenerate-scalar remapped tensors,
-        # which ``foreach_non_degenerate_tensor`` skips; account for
-        # their tiny SMEM scratch here via a direct iteration.
-        num_epi_warps = len(self.operation.epilogue_warp_id)
-
-        # The per-buffer ``byte_alignment`` passed to
-        # ``allocate_smem`` (see the matching ``f_reduce`` there)
-        # has to be mirrored here so the budget does not undercount.
-        # Each reduce destination's scratch is rounded up to this
-        # alignment by the allocator; the planner must reserve the
-        # same rounded-up size or the AB-stage count can come out
-        # one stage too generous in tight-SMEM configurations.
-        reduce_byte_alignment = 16
-
-        def f_reduce(tensor_name, attributes):
-            if attributes.reduce_op is None:
+        # The per-tile buffers all belong to remapped tensors.
+        def f_tile(tensor_name, attributes):
+            if not attributes.has_tile_buffer:
                 return
-            if attributes.degenerate_to_scalar:
-                fold_layout = cutlass.cute.make_layout(num_epi_warps)
-            else:
-                # Exact kept-axis extent, shared with ``allocate_smem`` via
-                # ``DenseGemmEFC.reduce_fold_extent`` -- the planner and the
-                # allocator must agree or the AB-stage budget miscounts.
-                fold_layout = cutlass.cute.make_layout(
-                    self.operation.reduce_fold_extent(attributes)
-                )
-            # Sized in the destination's dtype, matching ``allocate_smem``
-            # (the fold runs at the destination's precision).  The remapped
-            # pseudo-name is not a JIT parameter; the source tensor is.
-            raw_size = cutlass.cute.size_in_bytes(
-                self.parameter[attributes.mapped_source].element_type,
-                fold_layout,
-            )
-            size = (
-                (raw_size + reduce_byte_alignment - 1)
-                // reduce_byte_alignment
-                * reduce_byte_alignment
-            )
-            self.smem_size_of_reduce_tensors += size
-            log(
-                f"JIT.compute_stage smem storage to reduce tensor {tensor_name}: "
-                f"{size} bytes ({raw_size} raw, rounded to "
-                f"{reduce_byte_alignment}-byte alignment)"
-            )
+            element_type, layout = self.tile_buffer(attributes)
+            size = cutlass.cute.size_in_bytes(element_type, layout)
+            # The allocator rounds up too, or one A/B stage too many could fit.
+            size = (size + 15) // 16 * 16
+            self.smem_size_of_tile_buffers += size
+            log(f"JIT.compute_stage smem tile buffer of {tensor_name}: {size} bytes")
 
-        self.efc.foreach_remapped_tensor(f_reduce)
+        self.efc.foreach_remapped_tensor(f_tile)
+
+    def tile_buffer(self, attributes):
+        """Element type and layout of the SMEM buffer behind ``has_tile_buffer``.
+
+        A scalar reduction has one slot per epilogue warp for the cross-warp
+        fold.  A kept-axis reduction and a vector loaded once per tile have one
+        per coordinate of their axis that a tile touches.  The remapped name is
+        not a JIT parameter, its source tensor is.
+        """
+        if attributes.degenerate_to_scalar:
+            extent = len(self.operation.epilogue_warp_id)
+        else:
+            extent = self.operation.tile_buffer_extent(attributes)
+        element_type = self.parameter[attributes.mapped_source].element_type
+        return element_type, cutlass.cute.make_layout(extent)
 
     @trace_in_mlir
     def smem_layout(self):
@@ -753,11 +734,11 @@ class _DenseGemmEFCKernel(_DenseGemmEFCKernelBase):
         """Allocate the shared memory for all the supplemental tensors."""
         self.smem_read = {}
         self.smem_written = {}
-        # Per-reduce-destination SMEM scratch for the cross-warp fold.
-        # One ``epi_dtype`` slot per epilogue warp, filled by lane 0 of
-        # each warp during ``Tensor.reduce`` and read by warp 0 lane 0
-        # to do the final CTA-level fold before the global atomic.
-        self.smem_reduce = {}
+        # One buffer per reduce destination and per vector loaded once per
+        # tile.  A scalar reduction has one slot per epilogue warp, filled
+        # by lane 0 of each warp during ``Tensor.reduce`` and read by warp 0
+        # lane 0 to do the final CTA-level fold before the global atomic.
+        self.smem_tile = {}
 
         def f(tensor_name, attributes):
             if attributes.is_direct:
@@ -787,39 +768,15 @@ class _DenseGemmEFCKernel(_DenseGemmEFCKernelBase):
 
         self.foreach_tensor(f)
 
-        # Tiny scratch SMEM for each reduce destination: one slot per
-        # epi warp, sized in the destination's dtype.  The reduce-target
-        # iteration skips ``foreach_tensor`` (which filters out
-        # degenerate scalars) and goes through ``foreach_remapped_tensor``
-        # directly because reduce destinations are degenerate scalars.
-        num_epi_warps = len(self.operation.epilogue_warp_id)
-
-        def f_reduce(tensor_name, attributes):
-            if attributes.reduce_op is None:
+        def f_tile(tensor_name, attributes):
+            if not attributes.has_tile_buffer:
                 return
-            if attributes.degenerate_to_scalar:
-                # Scalar: one cross-warp fold slot per epilogue warp.
-                fold_layout = cute.make_layout(num_epi_warps)
-            else:
-                # Non-scalar (kept-axis): one slot per distinct kept
-                # coordinate a CTA touches, so the cross-thread fold runs
-                # in SMEM (cheap, per-SM) and only one global atomic per
-                # kept coordinate reaches the L2 atomic units.  The exact
-                # extent comes from ``DenseGemmEFC.reduce_fold_extent``,
-                # matching the runtime buffer view's cosize.
-                fold_layout = cute.make_layout(
-                    self.operation.reduce_fold_extent(attributes)
-                )
-            # Sized in the *destination's* dtype: the whole fold runs at
-            # the destination's precision (``Tensor.reduce`` converts the
-            # epilogue fragment at the boundary).
-            self.smem_reduce[tensor_name] = self.operation.smem.allocate_tensor(
-                element_type=self.parameter[tensor_name].element_type,
-                layout=fold_layout,
-                byte_alignment=16,
+            element_type, layout = self.efc.jit.tile_buffer(attributes)
+            self.smem_tile[tensor_name] = self.operation.smem.allocate_tensor(
+                element_type=element_type, layout=layout, byte_alignment=16
             )
 
-        self.efc.foreach_remapped_tensor(f_reduce)
+        self.efc.foreach_remapped_tensor(f_tile)
 
     @trace_in_mlir
     def copy_and_partition_supplemental_rmem_tensors(
@@ -852,6 +809,7 @@ class _DenseGemmEFCKernel(_DenseGemmEFCKernelBase):
         self.direct_load_atom = {}
         self.direct_store_atom = {}
         self.tTR_rC_direct = {}  # (T2R, T2R_M, T2R_N)
+        self.tTR_sC_tile = {}  # (T2R, T2R_M, T2R_N, (EPI_M, EPI_N))
         self.tTR_rD_direct = {}  # (T2R, T2R_M, T2R_N)
         # (T2R, T2R_M, T2R_N, EPI_M, EPI_N, RestM, RestN, RestL)
         self.tTR_gC_direct_partitioned = {}
@@ -886,7 +844,17 @@ class _DenseGemmEFCKernel(_DenseGemmEFCKernelBase):
                 # (read) or vice versa (write).  See _helpers for the
                 # partition shape and the auto-derive of
                 # ``num_bits_per_copy``.
-                if attributes.is_read:
+                if attributes.transport is Transport.TILE_GMEM_LOAD:
+                    self.tTR_sC_tile[tensor_name] = self.partition_tile_buffer(
+                        self.smem_tile[tensor_name],
+                        attributes.kept_tile_axis,
+                        tiled_copy_t2r.get_slice(epi_tidx),
+                        epi_tile,
+                    )
+                    self.tTR_rC_direct[tensor_name] = cute.make_rmem_tensor(
+                        tTR_rAcc.shape, element_type
+                    )
+                elif attributes.is_read:
                     (
                         self.direct_load_atom[tensor_name],
                         self.tTR_rC_direct[tensor_name],
@@ -1140,7 +1108,7 @@ class _DenseGemmEFCKernel(_DenseGemmEFCKernelBase):
             # duplicates in SMEM via the same zero-stride aliasing.
             # (T2R, T2R_M, T2R_N, (EPI_M, EPI_N))
             self.tTR_sReduce_partitioned[tensor_name] = self.partition_tile_buffer(
-                self.smem_reduce[tensor_name],
+                self.smem_tile[tensor_name],
                 attributes.kept_tile_axis,
                 thr_copy_t2r,
                 epi_tile,
@@ -1159,7 +1127,7 @@ class _DenseGemmEFCKernel(_DenseGemmEFCKernelBase):
             distinct = common_efc._tensor._count_distinct_offsets(smem_frag0)
             self.reduce_use_smem[tensor_name] = (
                 distinct * num_epi_threads
-                > self.operation.reduce_fold_extent(attributes)
+                > self.operation.tile_buffer_extent(attributes)
             )
             log(
                 f"Kernel.copy_and_partition_supplemental_rmem_tensors reduce SMEM: "
@@ -1845,7 +1813,6 @@ class DenseGemmEFC:
         self.c_layout = None
         self.c_name_bigger = self.efc.jit.read_tensor_name_with_bigger_element_type()
         if cutlass.const_expr(self.c_name_bigger):
-            # The tensor with the biggest data type might be a broadcast vector.
             c = self.efc.jit.get_remapped_tensor_or_itself(self.c_name_bigger)
             log(f"{self.c_name_bigger = } -> {c = !s}")
             self.c_dtype = c.element_type
@@ -3042,6 +3009,9 @@ class DenseGemmEFC:
                     (None, None, None, None, None, acc_consumer_state.index)
                 ]
                 log(f"tTR_tAcc = {tTR_tAcc!s}")
+                self.efc.kernel.load_tile_vectors(
+                    epilogue_sync_barrier, mma_tile_coord_mnl
+                )
                 #
                 # Wait for accumulator buffer full
                 #
@@ -3322,11 +3292,12 @@ class DenseGemmEFC:
         _helpers.epilogue_gmem_copy_and_partition_non_tma
     )
 
-    def reduce_fold_extent(self, attributes) -> int:
-        """Exact SMEM fold-buffer extent for a kept-axis reduce destination.
+    def tile_buffer_extent(self, attributes) -> int:
+        """Exact extent of the SMEM buffer of a kept-axis reduce destination
+        or of a vector loaded once per tile.
 
         The kernel's buffer view is the ``mma_tiler`` output tile with the
-        folded axes zero-strided, so its cosize is exactly the kept axis's
+        other axis zero-strided, so its cosize is exactly the kept axis's
         tile extent -- also under 2-CTA MMA, where the tile is the whole
         (2m, n) instruction tile.  The planner's SMEM budget
         (``compute_stages``) and the allocator (``allocate_smem``) must
@@ -3384,14 +3355,14 @@ class DenseGemmEFC:
         # epilogue warps store them all directly.
         d_bytes_per_stage = self.efc.jit.smem_size_in_bytes_of_written_tensors()
         d_bytes = d_bytes_per_stage * self.num_d_stage
-        # Fixed SMEM scratch for ``Tensor.reduce`` destinations,
-        # allocated once per kernel (not per pipeline stage).
-        reduce_bytes = self.efc.jit.smem_size_in_bytes_of_reduce_tensors()
+        # Fixed SMEM for the per-tile buffers, allocated once per kernel
+        # (not per pipeline stage).
+        tile_buffer_bytes = self.efc.jit.smem_size_in_bytes_of_tile_buffers()
 
         # Calculate A/B stages
         self.num_ab_stage = (
             self.smem_capacity // self.occupancy
-            - (mbar_helpers_bytes + c_bytes + d_bytes + reduce_bytes)
+            - (mbar_helpers_bytes + c_bytes + d_bytes + tile_buffer_bytes)
         ) // ab_bytes_per_stage
         log(f"{common_efc.TAB}{self.num_ab_stage = }")
 
@@ -3406,7 +3377,7 @@ class DenseGemmEFC:
                 self.smem_capacity
                 - self.occupancy * ab_bytes_per_stage * self.num_ab_stage
                 - self.occupancy
-                * (mbar_helpers_bytes + c_bytes + d_bytes + reduce_bytes)
+                * (mbar_helpers_bytes + c_bytes + d_bytes + tile_buffer_bytes)
             ) // (self.occupancy * d_bytes_per_stage)
         log(f"{common_efc.TAB}new {self.num_d_stage = }")
 

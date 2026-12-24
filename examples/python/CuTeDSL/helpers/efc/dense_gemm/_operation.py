@@ -374,7 +374,7 @@ class _DenseGemmEFCKernelBase(common_efc.EFC.Kernel):
                 return
             if attributes.degenerate_to_scalar:
                 epilogue_context.reduce[tensor_name] = self.parameter[tensor_name]
-                epilogue_context.reduce_smem[tensor_name] = self.smem_reduce[
+                epilogue_context.reduce_smem[tensor_name] = self.smem_tile[
                     tensor_name
                 ]
                 log(
@@ -507,6 +507,31 @@ class _DenseGemmEFCKernelBase(common_efc.EFC.Kernel):
         )()
 
     @trace_in_mlir
+    def load_tile_vectors(self, barrier, mma_tile_coord_mnl):
+        """Copy this output tile's part of every ``TILE_GMEM_LOAD`` vector to
+        SMEM, while the MMA still computes the tile.
+
+        The last barrier of the subtile loop already joined every reader of
+        the previous tile's values.
+        """
+        copies = []
+        for tensor_name in self.tTR_sC_tile:
+            attributes = self.efc.parameter_attributes[tensor_name]
+            vector, valid = self.tile_vector(
+                self.parameter[f"{tensor_name}_gmem_tensor_read"],
+                attributes.kept_tile_axis,
+                mma_tile_coord_mnl,
+            )
+            extent = self.operation.tile_buffer_extent(attributes)
+            copies.append((self.smem_tile[tensor_name], vector, valid, extent))
+        if copies:
+            epi_warp_id = self.operation.epilogue_warp_id
+            common_efc._tensor._emit_tile_vector_copies(
+                copies, len(epi_warp_id), epi_warp_id[0]
+            )
+            barrier.arrive_and_wait()
+
+    @trace_in_mlir
     def reduce_smem_init(self, barrier):
         """Before the subtile loop: zero each SMEM-staged kept-axis reduce
         target's per-CTA fold buffer to the op identity.
@@ -531,8 +556,8 @@ class _DenseGemmEFCKernelBase(common_efc.EFC.Kernel):
                 # The fold buffer and its identity live in the
                 # destination's dtype (see ``Tensor.reduce``).
                 self.parameter[tensor_name].element_type,
-                self.smem_reduce[tensor_name],
-                self.operation.reduce_fold_extent(attributes),
+                self.smem_tile[tensor_name],
+                self.operation.tile_buffer_extent(attributes),
                 barrier,
                 len(epi_warp_id),
                 epi_warp_id[0],
@@ -568,10 +593,10 @@ class _DenseGemmEFCKernelBase(common_efc.EFC.Kernel):
                 # Destination dtype, matching the fold buffer and the
                 # global atomic (see ``Tensor.reduce``).
                 self.parameter[tensor_name].element_type,
-                self.smem_reduce[tensor_name],
+                self.smem_tile[tensor_name],
                 vector,
                 valid,
-                self.operation.reduce_fold_extent(attributes),
+                self.operation.tile_buffer_extent(attributes),
                 barrier,
                 len(epi_warp_id),
                 epi_warp_id[0],
@@ -625,6 +650,12 @@ class _DenseGemmEFCKernelBase(common_efc.EFC.Kernel):
 
         def f(tensor_name, attributes):
             if not attributes.is_direct or not attributes.is_read:
+                return
+            if attributes.transport is common_efc.Transport.TILE_GMEM_LOAD:
+                common_efc._tensor._load_tile_vector(
+                    self.tTR_sC_tile[tensor_name][(None, None, None, subtile_idx)],
+                    self.tTR_rC_direct[tensor_name],
+                )
                 return
             vector_elements = self.direct_load_vector_elements[tensor_name]
             if vector_elements not in preds:

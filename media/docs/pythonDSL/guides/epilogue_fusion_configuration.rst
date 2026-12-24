@@ -274,6 +274,10 @@ width and layout constraints that some tensors cannot meet, so ``load`` and
    * - ``TMA`` (default)
      - read and write
      - TMA bulk-tensor copy through shared memory
+   * - ``TILE_GMEM_LOAD`` (default for vectors)
+     - read
+     - copy of a vector broadcast along M or N, once per output tile, to
+       shared memory; every subtile reads it from there
    * - ``SYNC_GMEM_LOAD``
      - read
      - per-thread copy from global memory straight into registers
@@ -294,8 +298,8 @@ width and layout constraints that some tensors cannot meet, so ``load`` and
 
 The members are also reachable as ``efc_config.SYNC_GMEM_LOAD`` and so on. An
 optional ``num_bits_per_copy=`` sets the width of each copy; by default the
-widest width the fragment's alignment allows is used, up to 256 bits. A tensor
-uses the same ``via`` on every access.
+widest width the fragment's alignment allows is used, up to 256 bits. ``TMA``
+and ``TILE_GMEM_LOAD`` do not take it. A tensor uses the same ``via`` on every access.
 
 Constraints
 -----------

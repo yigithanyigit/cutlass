@@ -396,7 +396,8 @@ def _fold_by_destination(value, op, smem_frag):
     ``smem_frag`` is the thread's view of the per-tile buffer: positions that
     differ only in a folded axis have the same, compile-time, offset in it.
     Returns ``(position, offset, partial)`` per distinct offset, where
-    ``position`` is one of the fragment positions folded into ``partial``.
+    ``position`` is the first fragment position folded into ``partial``, the one
+    with the smallest coordinates: if it is past the output, so are the others.
     """
     frag = cute.make_rmem_tensor(smem_frag.shape, value.dtype)
     frag.store(value)
@@ -463,7 +464,7 @@ def _emit_axis_reduce(value, op, dest, smem_frag, in_bounds):
 
 
 @cute.jit
-def _reduce_smem_stripe(kept_extent, num_epi_warps, first_epi_warp_id):
+def _epilogue_stripe(kept_extent, num_epi_warps, first_epi_warp_id):
     """Cooperative striping over a ``kept_extent`` SMEM buffer: returns
     ``(epi_tidx, num_epi_threads, n_stripes)`` so epi thread ``epi_tidx``
     owns slots ``epi_tidx, epi_tidx + num_epi_threads, ...``.  ``n_stripes``
@@ -492,7 +493,7 @@ def _emit_axis_reduce_smem_init(
     before the subtile loop) and fence so every thread sees it before the
     first fold."""
     identity = _op_identity(op, dtype)
-    epi_tidx, num_epi_threads, n_stripes = _reduce_smem_stripe(
+    epi_tidx, num_epi_threads, n_stripes = _epilogue_stripe(
         kept_extent, num_epi_warps, first_epi_warp_id
     )
     for s in cutlass_dsl.range_constexpr(n_stripes):
@@ -537,7 +538,7 @@ def _emit_axis_reduce_smem_flush(
     then fence so a persistent CTA can re-init the buffer for its next
     output tile without racing this flush's reads."""
     barrier.arrive_and_wait()
-    epi_tidx, num_epi_threads, n_stripes = _reduce_smem_stripe(
+    epi_tidx, num_epi_threads, n_stripes = _epilogue_stripe(
         kept_extent, num_epi_warps, first_epi_warp_id
     )
     for s in cutlass_dsl.range_constexpr(n_stripes):
@@ -546,6 +547,43 @@ def _emit_axis_reduce_smem_flush(
             dest_iter = vector.iterator + cute.crd2idx(slot, vector.layout)
             _op_atomic(op, dtype, dest_iter, smem_buf[slot])
     barrier.arrive_and_wait()
+
+
+@cute.jit
+def _emit_tile_vector_copies(copies, num_epi_warps, first_epi_warp_id):
+    """Copy vectors to SMEM, each split over the epilogue warps.  No barrier here.
+
+    ``copies`` holds ``(smem_buf, vector, valid, extent)`` tuples: the first
+    ``valid`` of ``extent`` elements exist, and the slots past them repeat the
+    last one, which only elements outside the output read.  All loads start
+    before the first store waits for its value, so the GMEM latencies overlap.
+    """
+    stores = []
+    for i in cutlass_dsl.range_constexpr(len(copies)):
+        smem_buf, vector, valid, extent = copies[i]
+        epi_tidx, num_epi_threads, n_stripes = _epilogue_stripe(
+            extent, num_epi_warps, first_epi_warp_id
+        )
+        for s in cutlass_dsl.range_constexpr(n_stripes):
+            slot = epi_tidx + s * num_epi_threads
+            stores.append((smem_buf, extent, slot, vector[min(slot, valid - 1)]))
+    for i in cutlass_dsl.range_constexpr(len(stores)):
+        smem_buf, extent, slot, value = stores[i]
+        if slot < extent:
+            smem_buf[slot] = value
+
+
+def _load_tile_vector(smem_frag, destination):
+    """Fill the register fragment ``destination`` from this subtile's view of a
+    per-tile vector, with one load per distinct element."""
+    source = cute.group_modes(smem_frag, 0, cute.rank(smem_frag))
+    flat = cute.group_modes(destination, 0, cute.rank(destination))
+    loaded = {}
+    for i in range(cute.size(source)):
+        offset = int(cute.crd2idx(i, source.layout))
+        if offset not in loaded:
+            loaded[offset] = (source.iterator + offset).load()
+        flat[i] = loaded[offset]
 
 
 def _ensure_split_not_read(attributes, name):
@@ -597,7 +635,7 @@ def _ensure_no_reduce_read_conflict(attributes, name):
 class Transport(enum.Enum):
     """Per-tensor data transport for an EFC supplemental tensor.
 
-    Selects between four classes of GMEM<->register data movement,
+    Selects between five classes of GMEM<->register data movement,
     along two orthogonal axes: TMA descriptor vs. direct addressing,
     and synchronous vs. asynchronous to the issuing thread.
 
@@ -609,6 +647,12 @@ class Transport(enum.Enum):
       from GMEM to a register fragment.  Used for read tensors
       whose alignment, vector width or dimensionality cannot be
       expressed as a TMA descriptor.
+    * ``TILE_GMEM_LOAD`` -- for a vector broadcast along M or N (read
+      only), and its default.  Before the first subtile of an output
+      tile the epilogue warps copy the tile's part of the vector to
+      SMEM once; every subtile reads it from there.  The other
+      transports treat the vector as a whole ``(M, N)`` matrix and
+      read it again for every subtile.
     * ``SYNC_GMEM_STORE`` -- synchronous direct store (write only).
       Symmetric to ``SYNC_GMEM_LOAD``: the consumer warp emits a
       per-thread ``cute.copy`` from a register fragment to GMEM.
@@ -621,12 +665,18 @@ class Transport(enum.Enum):
     """
 
     TMA = "tma"
+    TILE_GMEM_LOAD = "tile_gmem_load"
     SYNC_GMEM_LOAD = "sync_gmem_load"
     SYNC_GMEM_STORE = "sync_gmem_store"
     ASYNC_GMEM_LOAD = "async_gmem_load"
 
 
-_LOAD_TRANSPORTS = (Transport.TMA, Transport.SYNC_GMEM_LOAD, Transport.ASYNC_GMEM_LOAD)
+_LOAD_TRANSPORTS = (
+    Transport.TMA,
+    Transport.TILE_GMEM_LOAD,
+    Transport.SYNC_GMEM_LOAD,
+    Transport.ASYNC_GMEM_LOAD,
+)
 _STORE_TRANSPORTS = (Transport.TMA, Transport.SYNC_GMEM_STORE)
 
 
@@ -749,12 +799,13 @@ class Tensor:
 
         @property
         def is_direct(self) -> bool:
-            """True iff this tensor bypasses SMEM staging entirely (the
-            synchronous register<->GMEM transports).  ``ASYNC_GMEM_LOAD``
-            still uses SMEM staging and therefore is *not* "direct" in
-            this sense -- the predicate is used to gate skips of the
-            staging machinery."""
+            """True iff this tensor bypasses the per-subtile staging
+            pipelines: the epilogue warps move it themselves.
+            ``ASYNC_GMEM_LOAD`` is staged by the load warp and therefore is
+            *not* "direct" in this sense -- the predicate is used to gate
+            skips of the staging machinery."""
             return self.transport in (
+                Transport.TILE_GMEM_LOAD,
                 Transport.SYNC_GMEM_LOAD,
                 Transport.SYNC_GMEM_STORE,
             )
@@ -809,6 +860,15 @@ class Tensor:
             axes = [axis for axis in self.reduce_kept_axes if axis in (0, 1)]
             return axes[0] if len(axes) == 1 else None
 
+        @property
+        def has_tile_buffer(self) -> bool:
+            """Whether the kernel keeps one SMEM buffer per CTA for this
+            tensor: a reduction's scratch, or a vector loaded once per tile."""
+            return (
+                self.reduce_op is not None
+                or self.transport is Transport.TILE_GMEM_LOAD
+            )
+
     def __init__(
         self,
         phase: Phase,
@@ -843,13 +903,24 @@ class Tensor:
         """Stamp the copy options on first call; verify on later calls."""
         # ``num_bits_per_copy`` sizes a direct (synchronous or async)
         # GMEM transaction; TMA derives its own transfer width from the
-        # descriptor, so an explicit width with ``via=Transport.TMA`` is
-        # a meaningless config.  Reject it loudly rather than silently
-        # ignore it, matching the runtime-side validation.
-        if via is Transport.TMA and num_bits_per_copy is not None:
+        # descriptor and a per-tile load moves single elements, so an
+        # explicit width is a meaningless config there.  Reject it loudly
+        # rather than silently ignore it, matching the runtime-side
+        # validation.
+        if (
+            via in (Transport.TMA, Transport.TILE_GMEM_LOAD)
+            and num_bits_per_copy is not None
+        ):
             raise ValueError(
-                f"Tensor {self.name!r}: num_bits_per_copy is only valid "
-                f"for non-TMA transports, not via={via}."
+                f"Tensor {self.name!r}: num_bits_per_copy is not valid for via={via}."
+            )
+        if (
+            via is Transport.TILE_GMEM_LOAD
+            and self.attributes.kept_tile_axis is None
+        ):
+            raise ValueError(
+                f"Tensor {self.name!r}: TILE_GMEM_LOAD reads a vector broadcast "
+                f"along M or N with remap_modes[...]."
             )
         # The flags are *per tensor*, not per access -- a tensor that is
         # both read and written must use the same ``via`` for both.
@@ -879,7 +950,7 @@ class Tensor:
     def load(
         self,
         *,
-        via: Transport = Transport.TMA,
+        via: Transport | None = None,
         num_bits_per_copy: int | None = None,
     ):
         """Load a tensor value inside the EFC function.
@@ -889,7 +960,9 @@ class Tensor:
         - ThreadOperation: load from the epilogue context and cast to epi dtype
         - PyTorchEvaluation: return the runtime tensor from evaluation inputs
 
-        ``via`` selects the data transport; see ``Transport``.
+        ``via`` selects the data transport; see ``Transport``.  The
+        default is ``TILE_GMEM_LOAD`` for a vector broadcast along M or N
+        and ``TMA`` for everything else.
         ``num_bits_per_copy`` (compile-time int, default ``None``)
         controls the transaction width for non-TMA transports.
         ``None`` means "auto-derive in the kernel from the per-thread
@@ -902,6 +975,9 @@ class Tensor:
         the same ``_ensure_no_reduce_read_conflict`` helper, so the
         diagnostic fires regardless of which call happens first.
         """
+        if via is None:
+            is_vector = self.attributes.kept_tile_axis is not None
+            via = Transport.TILE_GMEM_LOAD if is_vector else Transport.TMA
         if via not in _LOAD_TRANSPORTS:
             raise ValueError(
                 f"Tensor.load() ``via`` must be one of "
@@ -936,7 +1012,7 @@ class Tensor:
                 # ``tTR_rC_direct.load()`` after a per-subtile direct
                 # load fired before this body ran.  ``ASYNC_GMEM_LOAD``
                 # follows the same per-subtile pattern as TMA but
-                # through ``cp.async`` -- not yet wired up here.
+                # through ``cp.async``.
                 return self.configuration.epilogue_context.load[self.name].to(
                     self.efc.operation.epi_dtype
                 )

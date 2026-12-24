@@ -132,6 +132,7 @@ For those cases `Tensor.load` and `Tensor.store` accept an explicit
 | `Transport` member | Direction | SMEM staging | Implementation |
 |--------------------|-----------|--------------|----------------|
 | `TMA` (default) | read & write | yes | TMA descriptor + bulk-tensor copy engine |
+| `TILE_GMEM_LOAD` (default for vectors) | read | once per output tile | epilogue warps copy a vector broadcast along M or N |
 | `SYNC_GMEM_LOAD` | read | no | per-thread `cute.copy` register&lt;-GMEM |
 | `SYNC_GMEM_STORE` | write | no | per-thread `cute.copy` register-&gt;GMEM |
 | `ASYNC_GMEM_LOAD` | read | yes | per-thread `cp.async` G2S |
@@ -524,6 +525,12 @@ configured with a non-default `Transport` (see
 [Per-Tensor Transport](#per-tensor-transport) in "Quick Start / User-Facing API"), its
 data path differs:
 
+- `TILE_GMEM_LOAD`, the default for a vector broadcast along M or N:
+  while the MMA computes a tile, the epilogue warps copy the tile's part
+  of every such vector to one SMEM buffer per vector
+  (`load_tile_vectors`), then join `epilogue_sync_barrier`.  Each subtile
+  loads the elements it needs from that buffer.  The vector takes no
+  pipeline stage and does not make the subtiles smaller.
 - `SYNC_GMEM_LOAD` / `SYNC_GMEM_STORE`: bypass SMEM entirely.  The
   consumer warp issues a per-thread `cute.copy` between GMEM and
   the register fragment, inline in the EFC body.  No SMEM stage,
@@ -595,6 +602,7 @@ Update this list together with the code.
 | Accumulator stage in TMEM | MMA -> epilogue warps | `acc_pipeline.consumer_wait`, after a `tcgen05.commit` | every epilogue thread runs `fence_view_async_tmem_load()`, then joins `epilogue_sync_barrier`; then one lane per warp arrives in `consumer_release` |
 | Accumulator registers | `tcgen05.ld` -> epilogue | `fence_view_async_tmem_load()`: the load is asynchronous | the next subtile's load, after the epilogue |
 | Staged read in SMEM | load warp (TMA, `cp.async`) -> epilogue warps | `c_pipeline.consumer_wait`, which counts the TMA bytes and one arrival per `cp.async` thread | `sync_warp()`, then `consumer_release`: one lane arrives for its warp, so every lane must have finished its loads |
+| Vectors of one tile in SMEM | all epilogue warps copy -> all epilogue warps | the barrier that ends `load_tile_vectors` | the barrier at the end of the tile's last subtile, before the next tile's copy |
 | Written stage in SMEM | epilogue warps -> TMA | fence to the async proxy, then `epilogue_sync_barrier`; one warp issues the store | `d_pipeline.producer_acquire` waits until at most `num_d_stage - 1` stores are pending, then a second barrier lets the other warps go on |
 | Scalar reduce slots in SMEM | lane 0 of each warp -> warp 0 | a barrier inside `reduce` | the barrier at the end of the subtile, or an extra one before a second `reduce` on the same destination in one subtile |
 | Kept-axis fold buffer in SMEM | atomics -> flush | the barrier that starts the flush | the barrier that ends the flush; the next tile's `reduce_smem_init` clears the buffer and ends with a barrier too |

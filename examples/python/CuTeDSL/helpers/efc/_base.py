@@ -390,13 +390,19 @@ class JIT(VariadicParameters):
         """The type of the read tensor is used to compute a lot of
         implementation details about tiling and so on in the kernel. Return
         the name of the read tensor with the biggest element_type, or None
-        if there is no read tensor."""
-        if self.efc.read_tensor_names:
-            return max(
-                (tensor_name for tensor_name in self.efc.read_tensor_names),
-                key=lambda tensor_name: self.tensor_dtype[tensor_name].width,
-            )
-        return None
+        if there is no read tensor.  Scalars and vectors loaded once per tile
+        are left out: they do not move subtile by subtile."""
+        attributes = self.efc.parameter_attributes
+        return max(
+            (
+                name
+                for name in self.efc.read_tensor_names
+                if not attributes[name].degenerate_to_scalar
+                and attributes[name].transport is not Transport.TILE_GMEM_LOAD
+            ),
+            key=lambda name: self.tensor_dtype[name].width,
+            default=None,
+        )
 
     @trace_in_mlir
     def smem_size_in_bytes_of_read_tensors(self):
@@ -417,16 +423,16 @@ class JIT(VariadicParameters):
         return self.smem_size_of_written_tensors
 
     @trace_in_mlir
-    def smem_size_in_bytes_of_reduce_tensors(self):
+    def smem_size_in_bytes_of_tile_buffers(self):
         """Get the fixed (non-staged) SMEM contribution from the
-        per-warp scratch buffers used by ``Tensor.reduce``
-        destinations.  Unlike the read/written totals, this is *not*
-        multiplied by a pipeline stage count -- one scratch buffer
-        is allocated per reduce destination for the whole kernel."""
+        scratch buffers of ``Tensor.reduce`` destinations and from the
+        vectors loaded once per tile.  Unlike the read/written totals,
+        this is *not* multiplied by a pipeline stage count -- one buffer
+        is allocated per tensor for the whole kernel."""
         log(
-            f"JIT.smem_size_in_bytes_of_reduce_tensors {self.smem_size_of_reduce_tensors = }"
+            f"JIT.smem_size_in_bytes_of_tile_buffers {self.smem_size_of_tile_buffers = }"
         )
-        return self.smem_size_of_reduce_tensors
+        return self.smem_size_of_tile_buffers
 
 
 class Kernel(VariadicParameters):

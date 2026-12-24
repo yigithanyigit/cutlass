@@ -107,6 +107,7 @@ class Configuration:
     # The module-level import path remains available for users who
     # prefer the qualified ``Transport.SYNC_GMEM_LOAD`` form.
     TMA = Transport.TMA
+    TILE_GMEM_LOAD = Transport.TILE_GMEM_LOAD
     SYNC_GMEM_LOAD = Transport.SYNC_GMEM_LOAD
     SYNC_GMEM_STORE = Transport.SYNC_GMEM_STORE
     ASYNC_GMEM_LOAD = Transport.ASYNC_GMEM_LOAD
