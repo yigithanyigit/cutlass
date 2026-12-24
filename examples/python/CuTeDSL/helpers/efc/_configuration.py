@@ -247,7 +247,7 @@ class Configuration:
         """ReGLU: ``up * relu(gate)``.  See ``gated``."""
         return self.gated("relu")
 
-    def accum_split(self, num_parts: int) -> tuple:
+    def accum_split(self, num_parts: int, value=None) -> tuple:
         """Split the accumulator into ``num_parts`` interleaved parts along N.
 
         Part ``i`` holds the accumulator elements whose N index is
@@ -262,6 +262,8 @@ class Configuration:
 
         :param num_parts: Number of interleaved parts, at least 2.
         :type num_parts: int
+        :param value: What to split instead of the accumulator: a value of its
+            width, such as the accumulator times a vector along N.
         :return: A ``num_parts``-tuple of accumulator parts.
         :rtype: tuple
         :raises ValueError: If ``num_parts`` is not a usable split factor
@@ -280,6 +282,8 @@ class Configuration:
                 # One narrowed thread-to-value map is built per kernel, so a
                 # second factor would leave one of the two sets of parts with
                 # a map built for the other's width.
+                if isinstance(value, SplitPart):
+                    raise ValueError("accum_split() cannot split a part again.")
                 previous = self.efc.accum_split_factor
                 if previous is not None and previous != num_parts:
                     raise ValueError(
@@ -294,30 +298,34 @@ class Configuration:
                 return tuple(SplitPart(num_parts) for _ in range(num_parts))
 
             case Phase.ThreadOperation:
-                return self._accum_split_fragment(num_parts)
+                fragment = self.epilogue_context.acc_frag
+                if value is not None:
+                    fragment = cutlass.cute.make_fragment_like(fragment, value.dtype)
+                    fragment.store(value)
+                return self._accum_split_fragment(num_parts, fragment)
 
             case Phase.PyTorchEvaluation:
                 # The reference accumulator is (m, n, l), so split on mode 1.
                 # An indivisible extent would slice into unequal parts and
                 # surface later as an opaque shape mismatch; the thread
                 # phase rejects the same split, so match it here.
-                n = self.accum_value.shape[1]
+                value = self.accum_value if value is None else value
+                n = value.shape[1]
                 if n % num_parts != 0:
                     raise ValueError(
                         f"accum_split({num_parts}) needs the accumulator's n "
                         f"extent ({n}) to be a multiple of {num_parts}."
                     )
-                return tuple(
-                    self.accum_value[:, i::num_parts, :] for i in range(num_parts)
-                )
+                return tuple(value[:, i::num_parts, :] for i in range(num_parts))
 
             case _:
                 raise NotImplementedError(
                     f"accum_split() not implemented for phase {self.phase}"
                 )
 
-    def _accum_split_fragment(self, num_parts: int) -> tuple:
-        """Take ``num_parts`` strided views of the accumulator register fragment.
+    def _accum_split_fragment(self, num_parts: int, fragment) -> tuple:
+        """Take ``num_parts`` strided views of a register fragment with the
+        accumulator's layout.
 
         The fragment is one thread's compact run of N-consecutive elements,
         so re-viewing it as ``(num_parts, n // num_parts)`` with stride ``(1, num_parts)`` puts
@@ -326,8 +334,7 @@ class Configuration:
         where it emits no instructions.
         """
         if getattr(self.epilogue_context, "accum_split_across_lanes", False):
-            return self._accum_split_exchange(num_parts)
-        fragment = self.epilogue_context.acc_frag
+            return self._accum_split_exchange(num_parts, fragment)
         # Normally already checked once per kernel by the operation; repeated
         # here so a body reaching this directly still gets the same error.
         n = check_accum_split_fragment(fragment, num_parts)
@@ -343,7 +350,7 @@ class Configuration:
             for i in range(num_parts)
         )
 
-    def _accum_split_exchange(self, num_parts: int) -> tuple:
+    def _accum_split_exchange(self, num_parts: int, fragment) -> tuple:
         """Gather each part from the lane that holds it.
 
         Each thread's fragment holds only one part's columns, and each
@@ -363,7 +370,6 @@ class Configuration:
         the in-thread split where a part is ``1 / num_parts`` of it.
         """
         epi_dtype = self.efc.operation.epi_dtype
-        fragment = self.epilogue_context.acc_frag
         if fragment.element_type.width != 32:
             raise NotImplementedError(
                 f"accum_split({num_parts}) across lanes shuffles 32-bit "
