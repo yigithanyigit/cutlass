@@ -3786,7 +3786,8 @@ class DenseGemmEFC:
             # Check mma tile shape and cluster shape (raises ValueError if invalid)
             self.check_valid_mma_tiler_and_cluster_shape(a.element_type, b.element_type)
 
-            # Check that TMA can address the tensors (raises ValueError if not)
+            # Check that the MMA and TMA can use the tensors (raises ValueError if not)
+            self._check_operand_majors(a, b)
             for name, tensor in (("A", a), ("B", b), ("D", d)):
                 check_tma_strides(name, tensor)
         except (ValueError, cutlass.testing.CantImplementError) as e:
@@ -4125,6 +4126,10 @@ class DenseGemmEFC:
         )
         return CompiledGemm(kernel, self.check_arguments)
 
+    @staticmethod
+    def _check_operand_majors(a, b):
+        """Check which axis of A and B is contiguous.  This MMA takes either."""
+
     def check_arguments(self, a, b, *arguments):
         """Check the arguments of one call of the compiled kernel.
 
@@ -4139,6 +4144,7 @@ class DenseGemmEFC:
                 f"accum_split({num_parts}) needs an output N that is a multiple "
                 f"of {num_parts}, got {b.shape[0]}."
             )
+        self._check_operand_majors(a, b)
         check_tma_strides("A", a)
         check_tma_strides("B", b)
         names = self.efc.epilogue_parameter_names

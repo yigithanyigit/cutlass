@@ -59,12 +59,20 @@ def check_tma_strides(name, tensor):
     16 bytes, silently dropping the remainder, so any other layout would be read
     or written at the wrong addresses.
 
-    :raises ValueError: If the tensor has no contiguous mode, or its address or
-        another stride is not a multiple of 16 bytes.
+    :raises ValueError: If the tensor does not have one contiguous mode, or its address
+        or another stride is not a multiple of 16 bytes.
     """
     bits = tensor.element_type.width
     if 1 not in tensor.stride:
         raise ValueError(f"TMA needs tensor '{name}' to be contiguous along one mode.")
+    # A matrix of one column (or row) with stride 1 along both axes: the kernel's layout
+    # tells which axis is contiguous, and it may be the wrong one.
+    is_matrix = len(tensor.shape) == 3
+    if is_matrix and tuple(tensor.stride[:2]) == (1, 1) and max(tensor.shape[:2]) > 1:
+        raise ValueError(
+            f"Tensor '{name}' of shape {tuple(tensor.shape)} must be contiguous along "
+            f"one axis, but has stride 1 along both."
+        )
     if tensor.data_ptr % 16 != 0:
         raise ValueError(
             f"TMA needs tensor '{name}' to start at a multiple of 16 bytes."

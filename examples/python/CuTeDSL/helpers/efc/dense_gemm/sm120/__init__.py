@@ -31,11 +31,11 @@
 
 Internal layout:
 
-  _operation -- ``DenseGemmEFCBlockScaledSm120``: the SM100 block-scaled
-                operation's host side and epilogue around a ping-pong kernel
-                with warp-level MMAs.
+  _operation -- ``DenseGemmEFCSm120`` and ``DenseGemmEFCBlockScaledSm120``: the
+                SM100 operations' host side and epilogue around a ping-pong
+                kernel with warp-level MMAs.
 """
 
-from ._operation import DenseGemmEFCBlockScaledSm120
+from ._operation import DenseGemmEFCBlockScaledSm120, DenseGemmEFCSm120
 
-__all__ = ["DenseGemmEFCBlockScaledSm120"]
+__all__ = ["DenseGemmEFCBlockScaledSm120", "DenseGemmEFCSm120"]

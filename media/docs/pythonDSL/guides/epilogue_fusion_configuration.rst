@@ -63,7 +63,7 @@ One subpackage per architecture provides the operations:
      - ``DenseGemmEFC``
      - ``DenseGemmEFCBlockScaled`` (MXFP8, NVFP4)
    * - ``helpers.efc.dense_gemm.sm120`` (Blackwell RTX)
-     -
+     - ``DenseGemmEFCSm120``
      - ``DenseGemmEFCBlockScaledSm120`` (MXFP8, NVFP4)
    * - ``helpers.efc.dense_gemm.sm107`` (Rubin)
      - ``DenseGemmEFCSm107``
@@ -274,6 +274,9 @@ part is ``n`` times narrower along N than the GEMM. ``swiglu()``, ``geglu()``,
 shorthands for ``up * activation(gate)``. A part combines with another part or
 with a scalar, not with a loaded full-width tensor.
 
+``accum_split(n, value)`` splits ``value`` instead, for example the accumulator
+times a scale per column.
+
 Per-Tensor Data Transport
 -------------------------
 
@@ -333,6 +336,9 @@ Constraints
   even M side with two-CTA instructions. The block-scaled operations use the
   block-scaled instruction's M, a tiler N of 64, 128, 192 or 256, and cluster
   sides of at most 4.
+- The Blackwell RTX operations take the 16-bit and 8-bit floating-point types,
+  one for both operands, contiguous along K, and accumulate in ``Float32``. The
+  MMA tiler is (128, 128), with one-CTA instructions and no cluster.
 - ``check_implementable`` reports a configuration the tensors cannot use
   before any compilation.
 

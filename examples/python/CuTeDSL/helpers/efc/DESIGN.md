@@ -1328,6 +1328,9 @@ def epilogue(efc_config, D, alpha):
 A part may be combined with another part or with a scalar.  It may not be
 combined with a tensor read, which spans the output's full N.
 
+`accum_split(num_parts, value)` cuts `value` instead of the accumulator, so do what works
+on full columns (a scale or a bias per column) before the split.
+
 `accum_split(num_parts)` returns a `num_parts`-tuple.  Part `i` holds the accumulator
 elements whose N index is congruent to `i` modulo `num_parts`, so each part has
 `1 / num_parts` of the accumulator's elements and a tensor written from them is
@@ -2038,12 +2041,14 @@ rows, two 32-bit columns.  Any other tile N is rejected at trace time.
 
 ## 17. Blackwell RTX (SM120)
 
-`DenseGemmEFCBlockScaledSm120` (`dense_gemm/sm120/_operation.py`) runs the same
-epilogues as `DenseGemmEFCBlockScaled` on GPUs without `tcgen05` and TMEM.  It
-inherits the framework, the epilogue of one subtile and the epilogue load warp,
-and replaces the main loop: warps multiply (`mma.sync`) into registers.  The MMA
-tile is 128x128, the CTA works alone, and A and B have one dtype and are
-contiguous along K.
+`DenseGemmEFCSm120` (BF16, F16, FP8) and `DenseGemmEFCBlockScaledSm120` (MXFP8,
+NVFP4) in `dense_gemm/sm120/_operation.py` run the same epilogues as their SM100
+counterparts on GPUs without `tcgen05` and TMEM.  They inherit the framework, the
+epilogue of one subtile and the epilogue load warp, and share one main loop
+(`_PingpongMixin`): warps multiply (`mma.sync`) into registers.  The classes differ in
+the MMA instruction and in the scale-factor operands.  The MMA tile is 128x128, the CTA
+works alone, the accumulator is fp32, and A and B have one dtype and are contiguous
+along K.
 
 Two groups of four warps take turns.  Group 0 computes the CTA's tiles 0, 2, ...
 and group 1 the tiles 1, 3, ...  While one group multiplies, the other runs its
@@ -2093,7 +2098,8 @@ value of an element is `code * scale / norm`.
 **Who holds a block.**  `partition_blocks` reads the thread-value layout at trace
 time.  Elements in one thread's registers fold there.  When neighbour lanes hold parts
 of a block they fold with shuffles, and warps fold through SMEM.  On SM100 a thread
-holds whole blocks, but with an MMA tile M of 64 four lanes share them.  On SM120 four lanes hold an NVFP4 block, and eight lanes of two
+holds whole blocks, but with an MMA tile M of 64 four lanes share them.  On SM120
+four lanes hold an NVFP4 block, and eight lanes of two
 warps an MXFP8 one.
 
 **Synchronization.**  Only the fold between warps shares memory: one lane of those that
@@ -2137,7 +2143,7 @@ and example files under
 | `dense_gemm/sm100/_helpers.py` | sm100 copy/partition helpers (TMEM, SMEM-load, GMEM TMA-store) |
 | `dense_gemm/sm100/_blockscaled.py` | `DenseGemmEFCBlockScaled`: the block-scaled (MX) operation on the base's scale-factor machinery (section 16) |
 | `_block_scales.py` | Scales and codes of NVFP4 and MXFP8 outputs (section 18) |
-| `dense_gemm/sm120/_operation.py` | Blackwell RTX `DenseGemmEFCBlockScaledSm120`: warp-level MMAs, two warp groups in turns (section 17) |
+| `dense_gemm/sm120/_operation.py` | Blackwell RTX `DenseGemmEFCSm120` and `DenseGemmEFCBlockScaledSm120`: warp-level MMAs, two warp groups in turns (section 17) |
 | `dense_gemm/sm107/_operation.py` | Rubin `DenseGemmEFCSm107` and `DenseGemmEFCBlockScaledSm107`: K=64 MMA builders, Bkeep-Breuse issue loops, shared `_Sm107K64Mixin` |
 
 ### Example files

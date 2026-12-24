@@ -27,7 +27,7 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-"""Block-scaled dense GEMM EFC operation for SM120 (RTX PRO Blackwell).
+"""Dense GEMM EFC operations for SM120 (RTX PRO Blackwell).
 
 SM120 has no tensor memory: a warp-level ``mma.sync`` accumulates in the
 registers of the threads that issue it, so those threads also run the epilogue.
@@ -59,7 +59,7 @@ from helpers.static_persistent_tile_scheduler import (
     StaticPersistentTileScheduler,
 )
 
-from ..sm100 import DenseGemmEFCBlockScaled
+from ..sm100 import DenseGemmEFC, DenseGemmEFCBlockScaled
 
 _NUM_GROUPS = 2
 _WARPS_PER_GROUP = 4
@@ -71,7 +71,7 @@ _MMA_REGISTERS = 232
 _EPI_TILE = (64, 32)
 
 
-class _Kernel(DenseGemmEFCBlockScaled.Kernel):
+class _Kernel(DenseGemmEFC.Kernel):
     """The epilogue's device side when one CTA computes the whole output tile."""
 
     def partition_output_tile(self, tiled):
@@ -87,12 +87,9 @@ class _Kernel(DenseGemmEFCBlockScaled.Kernel):
         )
 
 
-class DenseGemmEFCBlockScaledSm120(DenseGemmEFCBlockScaled):
-    """SM120 block-scaled (MXFP8, NVFP4) dense GEMM with EFC epilogue fusion.
-
-    Same interface as ``DenseGemmEFCBlockScaled``.  There is no two-CTA MMA and
-    the cluster is one CTA.
-    """
+class _PingpongMixin:
+    """The SM120 main loop, for operands with and without scale factors.  Tuples of
+    operands are ``(A, B)`` or ``(A, B, SFA, SFB)``."""
 
     Kernel = _Kernel
 
@@ -129,11 +126,17 @@ class DenseGemmEFCBlockScaledSm120(DenseGemmEFCBlockScaled):
             raise ValueError(f"The SM120 MMA tiler is (128, 128); got {mma_tiler_mn}.")
 
     def check_valid_dtypes(self, a_dtype, b_dtype):
-        """See the base class; the warp-level MMA has one operand dtype."""
+        """See the base class; the warp-level MMA has one operand dtype of at most
+        16 bits, and this loop an fp32 accumulator."""
         super().check_valid_dtypes(a_dtype, b_dtype)
-        if a_dtype is not b_dtype:
+        if (
+            a_dtype is not b_dtype
+            or a_dtype.width > 16
+            or self.acc_dtype is not cutlass.Float32
+        ):
             raise ValueError(
-                f"SM120 needs A and B of one dtype; got {a_dtype}, {b_dtype}."
+                f"SM120 needs A and B of one dtype of at most 16 bits and an fp32 "
+                f"accumulator; got {a_dtype}, {b_dtype}, {self.acc_dtype}."
             )
 
     @staticmethod
@@ -147,18 +150,20 @@ class DenseGemmEFCBlockScaledSm120(DenseGemmEFCBlockScaled):
         """The warp-level MMA, tiled over the four warps of a group."""
         self.check_valid_dtypes(self.a_dtype, self.b_dtype)
         self._check_tiler_and_cluster(self.mma_tiler[:2])
-        is_fp4 = self.a_dtype is cutlass.Float4E2M1FN
-        mma_op = warp.MmaMXF4NVF4Op if is_fp4 else warp.MmaMXF8Op
+        mma_op = self._make_mma_op()
+        # Each warp has 16 adjacent columns, a block of NVFP4 scales, for every type.
+        perm_m, perm_n, _ = sm120_utils.get_permutation_mnk(self.mma_tiler, 16, False)
         return cute.make_tiled_mma(
-            mma_op(self.a_dtype, self.acc_dtype, self.sf_dtype),
+            mma_op,
             cute.make_layout((2, 2, 1)),
-            permutation_mnk=sm120_utils.get_permutation_mnk(
-                self.mma_tiler, self.sf_vec_size, not is_fp4
-            ),
+            permutation_mnk=(perm_m, perm_n, mma_op.shape_mnk[2]),
         )
 
     def _setup_attributes(self):
-        self.mma_tiler = (*self.mma_tiler[:2], 128)
+        # With scale factors, the K extent of their atom.  Without them half of it:
+        # more and shorter stages keep the multiplying warps fed.
+        tile_k = 128 if self.has_scale_factors else 64
+        self.mma_tiler = (*self.mma_tiler[:2], tile_k)
         self.cta_tile_shape_mnk = self.mma_tiler
         self.epi_tile = tuple(map(cute.make_layout, _EPI_TILE))
         self._tiled_mma = self._create_tiled_mma()
@@ -168,17 +173,22 @@ class DenseGemmEFCBlockScaledSm120(DenseGemmEFCBlockScaled):
         self.efc.jit.smem_layout()
 
     def _make_ab_smem_layouts(self, num_stages):
-        """The staged ``(MN, K, STAGE)`` SMEM layouts of A, B, SFA and SFB."""
+        """The staged ``(MN, K, STAGE)`` SMEM layout of each operand."""
         tile_m, tile_n, tile_k = self.mma_tiler
         kinds = cute.nvgpu.warpgroup.SmemLayoutAtomKind
-        # A swizzle spans the K extent of the tile: 64 bytes of fp4, 128 of fp8.
-        is_fp4 = self.a_dtype is cutlass.Float4E2M1FN
+        # A swizzle spans a row of the tile.
+        row_bytes = tile_k * self.a_dtype.width // 8
         atom = cute.nvgpu.warpgroup.make_smem_layout_atom(
-            kinds.K_SW64 if is_fp4 else kinds.K_SW128, self.a_dtype
+            {64: kinds.K_SW64, 128: kinds.K_SW128}[row_bytes], self.a_dtype
         )
+        layouts = tuple(
+            cute.tile_to_shape(atom, (tile_mn, tile_k, num_stages), order=(0, 1, 2))
+            for tile_mn in (tile_m, tile_n)
+        )
+        if not self.has_scale_factors:
+            return layouts
         return (
-            cute.tile_to_shape(atom, (tile_m, tile_k, num_stages), order=(0, 1, 2)),
-            cute.tile_to_shape(atom, (tile_n, tile_k, num_stages), order=(0, 1, 2)),
+            *layouts,
             blockscaled_utils.sm120_make_smem_layout_sfa(
                 self._tiled_mma, self.mma_tiler, self.sf_vec_size, num_stages
             ),
@@ -188,7 +198,8 @@ class DenseGemmEFCBlockScaledSm120(DenseGemmEFCBlockScaled):
         )
 
     def _operand_dtypes(self):
-        return self.a_dtype, self.b_dtype, self.sf_dtype, self.sf_dtype
+        scales = (self.sf_dtype,) * 2 if self.has_scale_factors else ()
+        return self.a_dtype, self.b_dtype, *scales
 
     def _ab_bytes_per_stage(self):
         layouts = self._make_ab_smem_layouts(1)
@@ -199,20 +210,17 @@ class DenseGemmEFCBlockScaledSm120(DenseGemmEFCBlockScaled):
 
     def _create_mainloop_arguments(self, a, b, sfa, sfb):
         """The tiled MMA, then a TMA atom, tensor and staged SMEM layout for each
-        of A, B, SFA and SFB."""
+        operand.  ``sfa`` and ``sfb`` are None without scale factors."""
         tile_m, tile_n, tile_k = self.mma_tiler
         tma_atoms, tma_tensors = [], []
-        for operand, tile_mn, layout in zip(
-            (a, b, sfa, sfb), (tile_m, tile_n, tile_m, tile_n), self.ab_smem_layouts
-        ):
+        operands = (a, b, sfa, sfb) if self.has_scale_factors else (a, b)
+        for i, (operand, layout) in enumerate(zip(operands, self.ab_smem_layouts)):
             tma_atom, tma_tensor = cpasync.make_tiled_tma_atom(
                 cpasync.CopyBulkTensorTileG2SOp(),
                 operand,
                 cute.slice_(layout, (None, None, 0)),
-                (tile_mn, tile_k),
-                internal_type=(
-                    cutlass.Int16 if operand.element_type is self.sf_dtype else None
-                ),
+                (tile_m if i % 2 == 0 else tile_n, tile_k),
+                internal_type=cutlass.Int16 if i >= 2 else None,
             )
             tma_atoms.append(tma_atom)
             tma_tensors.append(tma_tensor)
@@ -228,12 +236,12 @@ class DenseGemmEFCBlockScaledSm120(DenseGemmEFCBlockScaled):
         """The MMAs are synchronous."""
 
     def _partition_tma(self, tma_atoms, tma_tensors, smem):
-        """The SMEM and GMEM sides of the TMA loads of A, B, SFA and SFB:
+        """The SMEM and GMEM sides of the TMA load of each operand:
         ``((ATOM_V, REST_V), STAGE)`` and
-        ``((ATOM_V, REST_V), loopMN, loopK, loopL)`` for each."""
+        ``((ATOM_V, REST_V), loopMN, loopK, loopL)``."""
         tile_m, tile_n, tile_k = self.mma_tiler
         views = []
-        for i in range(4):
+        for i in range(len(tma_atoms)):
             tiler = (tile_m if i % 2 == 0 else tile_n, tile_k)
             tiles = cute.local_tile(tma_tensors[i], tiler, (None, None, None))
             tSG_s, tSG_g = cpasync.tma_partition(
@@ -250,41 +258,48 @@ class DenseGemmEFCBlockScaledSm120(DenseGemmEFCBlockScaled):
         return views
 
     def _partition_operands(self, tiled_mma, thr_mma, group_tidx, smem):
-        """This thread's part of A, B, SFA and SFB: a ``(tiled copy, SMEM view,
-        register view)`` for each, and the registers in the MMA's order."""
-        sA, sB, sSFA, sSFB = smem
-        tCrA = tiled_mma.make_fragment_A(thr_mma.partition_A(sA)[(None, None, None, 0)])
-        tCrB = tiled_mma.make_fragment_B(thr_mma.partition_B(sB)[(None, None, None, 0)])
-        tCrSFA = sm120_utils.partition_fragment_SFA(
-            sSFA[(None, None, 0)], thr_mma, group_tidx
-        )
-        tCrSFB = sm120_utils.partition_fragment_SFB(
-            sSFB[(None, None, 0)], thr_mma, group_tidx
-        )
+        """This thread's part of each operand: a ``(tiled copy, SMEM view, register
+        view)``, and the registers in the MMA's order."""
         ldmatrix = cute.make_copy_atom(
             warp.LdMatrix8x8x16bOp(transpose=False, num_matrices=4), self.a_dtype
         )
-        copy_sf = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), self.sf_dtype)
-        perm_m, perm_n, perm_k = map(cute.size, tiled_mma.permutation_mnk)
-        copy_sfa = cute.make_tiled_copy(
-            copy_sf, sm120_utils.get_layoutSFA_TV(tiled_mma), (perm_m, perm_k)
-        )
-        copy_sfb = cute.make_tiled_copy(
-            copy_sf, sm120_utils.get_layoutSFB_TV(tiled_mma), (perm_n, perm_k)
-        )
-        copies = (
+        copies = [
             cute.make_tiled_copy_A(ldmatrix, tiled_mma),
             cute.make_tiled_copy_B(ldmatrix, tiled_mma),
-            copy_sfa,
-            copy_sfb,
-        )
-        registers = (tCrA, tCrB, tCrSFA, tCrSFB)
+        ]
+        registers = [
+            tiled_mma.make_fragment_A(
+                thr_mma.partition_A(smem[0])[(None, None, None, 0)]
+            ),
+            tiled_mma.make_fragment_B(
+                thr_mma.partition_B(smem[1])[(None, None, None, 0)]
+            ),
+        ]
+        if self.has_scale_factors:
+            copy_sf = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), self.sf_dtype)
+            perm_m, perm_n, perm_k = map(cute.size, tiled_mma.permutation_mnk)
+            copies += [
+                cute.make_tiled_copy(
+                    copy_sf, sm120_utils.get_layoutSFA_TV(tiled_mma), (perm_m, perm_k)
+                ),
+                cute.make_tiled_copy(
+                    copy_sf, sm120_utils.get_layoutSFB_TV(tiled_mma), (perm_n, perm_k)
+                ),
+            ]
+            registers += [
+                sm120_utils.partition_fragment_SFA(
+                    smem[2][(None, None, 0)], thr_mma, group_tidx
+                ),
+                sm120_utils.partition_fragment_SFB(
+                    smem[3][(None, None, 0)], thr_mma, group_tidx
+                ),
+            ]
         operands = []
-        for tiled_copy, source, destination in zip(copies, smem, registers):
+        for i, tiled_copy in enumerate(copies):
             thr_copy = tiled_copy.get_slice(group_tidx)
-            source = thr_copy.partition_S(source)
-            destination = thr_copy.retile(destination)
-            if tiled_copy in (copy_sfa, copy_sfb):
+            source = thr_copy.partition_S(smem[i])
+            destination = thr_copy.retile(registers[i])
+            if i >= 2:
                 # The scale layouts have stride 0 along replicated modes.
                 source = cute.filter_zeros(source)
                 destination = cute.filter_zeros(destination)
@@ -292,7 +307,7 @@ class DenseGemmEFCBlockScaledSm120(DenseGemmEFCBlockScaled):
         return operands, registers
 
     def _load_k_block(self, operands, stage, k_block):
-        """Load one K block of A, B, SFA and SFB from SMEM to registers."""
+        """Load one K block of each operand from SMEM to registers."""
         for tiled_copy, source, destination in operands:
             cute.copy(
                 tiled_copy,
@@ -300,24 +315,31 @@ class DenseGemmEFCBlockScaledSm120(DenseGemmEFCBlockScaled):
                 destination[(None, None, k_block)],
             )
 
+    def _multiply(self, tiled_mma, accumulators, registers, k_block):
+        """Multiply one K block and add it to the accumulators."""
+        a, b, *scales = [x[(None, None, k_block)] for x in registers]
+        if scales:
+            a, b = [a, scales[0]], [b, scales[1]]
+        cute.gemm(tiled_mma, accumulators, a, b, accumulators)
+
     @cute.jit
-    def _wait_ab_stage(
-        self, ab_pipeline, state, is_last, sf_valid_slots, sSFA, sSFB, barrier
-    ):
+    def _wait_ab_stage(self, ab_pipeline, state, is_last, size_k, scales, barrier):
         """Wait for a stage of A and B.  In the last K tile, zero the scale slots
         past K, which hold the padding of the caller's buffer."""
         ab_pipeline.consumer_wait(state)
-        if is_last and sf_valid_slots % 4 != 0:
-            if cute.arch.warp_idx() % _WARPS_PER_GROUP == 0:
-                for sSF in (sSFA, sSFB):
-                    self._zero_sf_padding(
-                        cute.recast_ptr(sSF.iterator, dtype=cutlass.Uint8),
-                        cute.cosize(sSF.layout) // self.num_ab_stage,
-                        state.index,
-                        sf_valid_slots,
-                        cute.arch.lane_idx(),
-                    )
-            barrier.arrive_and_wait()
+        if cutlass.const_expr(self.has_scale_factors):
+            sf_valid_slots = cute.ceil_div(size_k % self.mma_tiler[2], self.sf_vec_size)
+            if is_last and sf_valid_slots % 4 != 0:
+                if cute.arch.warp_idx() % _WARPS_PER_GROUP == 0:
+                    for sSF in scales:
+                        self._zero_sf_padding(
+                            cute.recast_ptr(sSF.iterator, dtype=cutlass.Uint8),
+                            cute.cosize(sSF.layout) // self.num_ab_stage,
+                            state.index,
+                            sf_valid_slots,
+                            cute.arch.lane_idx(),
+                        )
+                barrier.arrive_and_wait()
 
     def _partition_accumulator(self, tiled_mma, group_tidx, accumulators):
         """The counterpart of the TMEM load's partition: a tiled copy with the
@@ -389,7 +411,7 @@ class DenseGemmEFCBlockScaledSm120(DenseGemmEFCBlockScaled):
             order: cute.struct.MemRange[cutlass.Int64, 2 * _NUM_GROUPS]
 
         barriers = self.smem.allocate(Barriers)
-        (sA, sB, sSFA, sSFB) = tuple(
+        smem = tuple(
             self.smem.allocate_tensor(
                 element_type=dtype,
                 layout=getattr(layout, "outer", layout),
@@ -433,10 +455,9 @@ class DenseGemmEFCBlockScaledSm120(DenseGemmEFCBlockScaled):
         # Tiles of the operands, the output and the supplemental tensors
         #
         tile_m, tile_n, tile_k = self.mma_tiler
-        tma_views = self._partition_tma(tma_atoms, tma_tensors, (sA, sB, sSFA, sSFB))
+        tma_views = self._partition_tma(tma_atoms, tma_tensors, smem)
         size_k = cute.size(tma_tensors[0], mode=[1])
         k_tile_cnt = cute.ceil_div(size_k, tile_k)
-        sf_valid_slots = cute.ceil_div(size_k % tile_k, self.sf_vec_size)
 
         thr_mma = tiled_mma.get_slice(group_tidx)
         self.efc.kernel.partition_global_tensors_for_tiled_mma()
@@ -466,7 +487,7 @@ class DenseGemmEFCBlockScaledSm120(DenseGemmEFCBlockScaled):
                 coord_m, coord_n, coord_l = work_tile.tile_idx
                 for k_tile in cutlass.range(0, k_tile_cnt, 1, unroll=1):
                     ab_pipeline.producer_acquire(ab_producer_state)
-                    for i in cutlass.range_constexpr(4):
+                    for i in cutlass.range_constexpr(len(tma_atoms)):
                         smem_view, gmem_view = tma_views[i]
                         coord_mn = coord_m if i % 2 == 0 else coord_n
                         cute.copy(
@@ -499,10 +520,10 @@ class DenseGemmEFCBlockScaledSm120(DenseGemmEFCBlockScaled):
                 self.group_sync_bar_ids[0] + group, _THREADS_PER_GROUP
             )
 
-            operands, (tCrA, tCrB, tCrSFA, tCrSFB) = self._partition_operands(
-                tiled_mma, thr_mma, group_tidx, (sA, sB, sSFA, sSFB)
+            operands, registers = self._partition_operands(
+                tiled_mma, thr_mma, group_tidx, smem
             )
-            num_k_blocks = cute.size(tCrA, mode=[2])
+            num_k_blocks = cute.size(registers[0], mode=[2])
 
             # (MMA, MMA_M, MMA_N)
             accumulators = cute.make_rmem_tensor(
@@ -551,9 +572,8 @@ class DenseGemmEFCBlockScaledSm120(DenseGemmEFCBlockScaled):
                     ab_pipeline,
                     ab_state,
                     k_tile_cnt == 1,
-                    sf_valid_slots,
-                    sSFA,
-                    sSFB,
+                    size_k,
+                    smem[2:],
                     group_barrier,
                 )
                 self._load_k_block(operands, ab_state.index, 0)
@@ -568,27 +588,14 @@ class DenseGemmEFCBlockScaledSm120(DenseGemmEFCBlockScaled):
                                 ab_pipeline,
                                 ab_state,
                                 k_tile + 2 == k_tile_cnt,
-                                sf_valid_slots,
-                                sSFA,
-                                sSFB,
+                                size_k,
+                                smem[2:],
                                 group_barrier,
                             )
                         self._load_k_block(
                             operands, ab_state.index, (k_block + 1) % num_k_blocks
                         )
-                        cute.gemm(
-                            tiled_mma,
-                            accumulators,
-                            [
-                                tCrA[(None, None, k_block)],
-                                tCrSFA[(None, None, k_block)],
-                            ],
-                            [
-                                tCrB[(None, None, k_block)],
-                                tCrSFB[(None, None, k_block)],
-                            ],
-                            accumulators,
-                        )
+                        self._multiply(tiled_mma, accumulators, registers, k_block)
                 for k_block in cutlass.range_constexpr(num_k_blocks):
                     if k_block == num_k_blocks - 1:
                         cute.arch.sync_warp()
@@ -596,13 +603,7 @@ class DenseGemmEFCBlockScaledSm120(DenseGemmEFCBlockScaled):
                         ab_state.advance()
                     else:
                         self._load_k_block(operands, ab_state.index, k_block + 1)
-                    cute.gemm(
-                        tiled_mma,
-                        accumulators,
-                        [tCrA[(None, None, k_block)], tCrSFA[(None, None, k_block)]],
-                        [tCrB[(None, None, k_block)], tCrSFB[(None, None, k_block)]],
-                        accumulators,
-                    )
+                    self._multiply(tiled_mma, accumulators, registers, k_block)
                 ab_state.advance(k_tile_cnt)
 
                 # The other group may multiply; wait for its epilogue to end.
@@ -638,3 +639,30 @@ class DenseGemmEFCBlockScaledSm120(DenseGemmEFCBlockScaled):
                 tile_sched.advance_to_next_work()
                 tile_sched.advance_to_next_work()
                 work_tile = tile_sched.get_current_work()
+
+
+class DenseGemmEFCSm120(_PingpongMixin, DenseGemmEFC):
+    """SM120 dense GEMM with EFC epilogue fusion, for BF16, F16 and FP8 operands.
+
+    Same interface as ``DenseGemmEFC``.  There is no two-CTA MMA, the cluster is one
+    CTA, the MMA tiler is (128, 128), the accumulator is fp32, and A and B have one
+    dtype and are contiguous along K.
+    """
+
+    def _make_mma_op(self):
+        if self.a_dtype.width == 16:
+            return warp.MmaF16BF16Op(self.a_dtype, self.acc_dtype, (16, 8, 16))
+        return warp.MmaFP8Op(self.a_dtype, self.acc_dtype, (16, 8, 32))
+
+
+class DenseGemmEFCBlockScaledSm120(_PingpongMixin, DenseGemmEFCBlockScaled):
+    """SM120 block-scaled (MXFP8, NVFP4) dense GEMM with EFC epilogue fusion.
+
+    Same interface as ``DenseGemmEFCBlockScaled``, with the limits of
+    ``DenseGemmEFCSm120``.
+    """
+
+    def _make_mma_op(self):
+        is_fp4 = self.a_dtype is cutlass.Float4E2M1FN
+        mma_op = warp.MmaMXF4NVF4Op if is_fp4 else warp.MmaMXF8Op
+        return mma_op(self.a_dtype, self.acc_dtype, self.sf_dtype)

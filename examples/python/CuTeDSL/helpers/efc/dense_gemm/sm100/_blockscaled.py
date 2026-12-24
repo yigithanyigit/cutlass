@@ -166,7 +166,6 @@ class DenseGemmEFCBlockScaled(DenseGemmEFC):
     def check_arguments(self, a, b, sfa, sfb, *arguments):
         """See ``DenseGemmEFC.check_arguments``; also checks the scale factors."""
         self.check_valid_scale_factors(a, b, sfa, sfb)
-        self._check_operand_majors(a, b)
         super().check_arguments(a, b, *arguments)
 
     @staticmethod
@@ -231,10 +230,6 @@ class DenseGemmEFCBlockScaled(DenseGemmEFC):
         """See ``DenseGemmEFC.check_implementable``; with ``sfa`` and ``sfb``
         (both or neither) the scale factors are checked too."""
         super().check_implementable(a, b, d)
-        try:
-            self._check_operand_majors(a, b)
-        except ValueError as e:
-            raise cutlass.testing.CantImplementError(f"Configuration error: {e}") from e
         if (sfa is None) != (sfb is None):
             raise cutlass.testing.CantImplementError(
                 "Configuration error: pass both scale-factor tensors or neither"
