@@ -176,15 +176,35 @@ def swiglu(m, n, dtype, scale, level):
     d, alpha = _output(m, n // 2, dtype), _as_fp32(scale)
 
     def reference(x):
-        gate, up = x[:, 0::2] * alpha, x[:, 1::2] * alpha
-        sigmoid = torch.sigmoid(gate)
-        value = up * gate * sigmoid
-        # An error of one unit in exp's argument moves the sigmoid by |gate| (1 - sigmoid)
-        # units, and fp32 flushes a sigmoid below 2^-126 to zero.
-        error = value.abs() * (1 + (1 - sigmoid) * gate.abs())
-        return value, torch.where(sigmoid < 2.0**-126, value.abs() * 2.0**24, error)
+        return _swiglu(x[:, 0::2] * alpha, x[:, 1::2] * alpha)
 
     return Case(epilogue, [d, alpha], lambda p, e: ref.check(d, reference, p, e))
+
+
+def _swiglu(gate, up):
+    sigmoid = torch.sigmoid(gate)
+    value = up * gate * sigmoid
+    # An error of one unit in exp's argument moves the sigmoid by |gate| (1 - sigmoid)
+    # units, and fp32 flushes a sigmoid below 2^-126 to zero.
+    error = value.abs() * (1 + (1 - sigmoid) * gate.abs())
+    return value, torch.where(sigmoid < 2.0**-126, value.abs() * 2.0**24, error)
+
+
+def swiglu_of_columns(m, n, dtype, scale, level):
+    """Catches a gate scaled as another column, or a split that drops what was done before."""
+
+    def epilogue(efc_config, D, alpha, col_scale):
+        value = efc_config.accum() * alpha * col_scale.remap_modes[:, 0, :].load()
+        gate, up = efc_config.accum_split(2, value)
+        D.store(up * efc_config.silu(gate))
+
+    d, alpha, scales = _output(m, n // 2, dtype), _as_fp32(scale), _normal(n, 12)
+
+    def reference(x):
+        value = x * alpha * scales.double()
+        return _swiglu(value[:, 0::2], value[:, 1::2])
+
+    return Case(epilogue, [d, alpha, scales], lambda p, e: ref.check(d, reference, p, e))
 
 
 _GUARD = 256  # one tile edge: what a kernel that ignores the output bounds would touch
@@ -236,7 +256,10 @@ def reductions(m, n, dtype, scale, level):
     return Case(epilogue, [d, *(view for _, view in targets), alpha, offset], check)
 
 
-CASES = {f.__name__: f for f in (store, scalar, vectors, residual, mixed, swiglu, reductions)}
+CASES = {
+    f.__name__: f
+    for f in (store, scalar, vectors, residual, mixed, swiglu, swiglu_of_columns, reductions)
+}
 
 
 def block_scaled_output(m, n, fmt):

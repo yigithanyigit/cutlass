@@ -31,13 +31,17 @@ import dataclasses
 import pytest
 import torch
 
+import cutlass
 import efc_cases
 import efc_reference as ref
+from cutlass.cute.runtime import from_dlpack
 from efc_suite import *  # noqa: F403 -- the suite's tests run in this module
 from efc_suite import make_gemm
-from helpers.efc.dense_gemm.sm120 import DenseGemmEFCBlockScaledSm120
+from helpers.efc.dense_gemm.sm120 import DenseGemmEFCBlockScaledSm120, DenseGemmEFCSm120
 
 OPERATIONS = {
+    "fp8": DenseGemmEFCSm120,
+    "bf16": DenseGemmEFCSm120,
     "mxfp8": DenseGemmEFCBlockScaledSm120,
     "nvfp4": DenseGemmEFCBlockScaledSm120,
 }
@@ -57,17 +61,36 @@ def test_efc_refuses_shapes_of_other_gpus(gpu, refused):
         efc_cases.compile_gemm(make_gemm(gpu, "nvfp4", case.epilogue, refused), a, b, case)
 
 
+@pytest.mark.parametrize("operand", ["fp8", "mxfp8"])
 @pytest.mark.parametrize(
     "of, message",
     [
         (lambda x: x.view(torch.float8_e5m2), "one dtype"),
-        (lambda x: x[:128].mT.contiguous().mT, "contiguous along K"),
+        (lambda x: x.mT.contiguous().mT, "contiguous along K"),
     ],
 )
-def test_efc_refuses_unsupported_mxfp8_operands(gpu, of, message):
+def test_efc_refuses_unsupported_operands(gpu, operand, of, message):
     """Catches a B whose dtype or major the MMA would misread."""
-    a, b = ref.make_operand("mxfp8", 128, 128, seed=1), ref.make_operand("mxfp8", 128, 128, seed=2)
+    a, b = ref.make_operand(operand, 128, 128, seed=1), ref.make_operand(operand, 128, 128, seed=2)
     case = efc_cases.store(128, 128, torch.bfloat16, 1.0, 1.0)
     b = dataclasses.replace(b, data=of(b.data))
+    gemm = make_gemm(gpu, operand, case.epilogue)
     with pytest.raises(ValueError, match=message):
-        efc_cases.compile_gemm(make_gemm(gpu, "mxfp8", case.epilogue), a, b, case)
+        efc_cases.compile_gemm(gemm, a, b, case)
+    with pytest.raises(cutlass.testing.CantImplementError, match=message):
+        gemm.check_implementable(*map(efc_cases.matrix, (a.data, b.data, case.arguments[0])))
+
+
+def test_efc_refuses_32_bit_operands_and_other_accumulators(gpu):
+    """Catches a TF32 operand that would reach the fp8 MMA, and an accumulator that the
+    kernel would take for fp32."""
+    case = efc_cases.store(128, 128, torch.bfloat16, 1.0, 1.0)
+    d = efc_cases.matrix(case.arguments[0])
+    tf32 = from_dlpack(torch.ones(128, 128, 1, device="cuda"), assumed_align=16, force_tf32=True)
+    gemm = make_gemm(gpu, "fp8", case.epilogue)
+    with pytest.raises(cutlass.testing.CantImplementError, match="at most 16 bits"):
+        gemm.check_implementable(tf32, tf32, d)
+    a = efc_cases.matrix(torch.ones(128, 128, dtype=torch.float16, device="cuda"))
+    gemm.acc_dtype = cutlass.Float16
+    with pytest.raises(cutlass.testing.CantImplementError, match="fp32 accumulator"):
+        gemm.check_implementable(a, a, d)

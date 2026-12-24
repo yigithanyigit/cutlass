@@ -273,6 +273,29 @@ def test_efc_output_feeds_the_next_gemm(gpu, scaled):
     second.check(product, bound)
 
 
+@pytest.mark.parametrize("k", [32, 64, 160])
+@pytest.mark.parametrize(
+    "operand, dtype",
+    [
+        ("bf16", torch.float16),
+        ("bf16", torch.bfloat16),
+        ("fp8", torch.float8_e5m2),
+        ("fp8", torch.float8_e4m3fn),
+        ("mxfp8", torch.float8_e5m2),
+    ],
+)
+def test_efc_operand_types_and_short_k(gpu, operand, dtype, k):
+    """Catches an operand type read as another one, and a loop that needs two K tiles."""
+    m, n = 1544, 1440
+    generator = torch.Generator().manual_seed(1)
+    a, b = (torch.randint(-1, 2, (1, x, k), generator=generator).double() for x in (m, n))
+    d = torch.empty(1, m, n, device="cuda")
+    case = efc_cases.Case(lambda efc_config, D: D.store(efc_config.accum()), [d], None)
+    operands = [ref.make_integers(operand, x, dtype) for x in (a, b)]
+    efc_cases.compile_gemm(make_gemm(gpu, operand, case.epilogue), *operands, case)(*operands, case)
+    assert torch.equal(d.cpu().double(), a @ b.mT)
+
+
 def test_efc_two_reductions_of_one_target(gpu, simple):
     """Catches a second reduction that overwrites the scratch the first still reads."""
 
@@ -554,6 +577,16 @@ def test_efc_refuses_empty_operands(gpu, fmt, which):
     else:
         b = cut(b, 0, 128)
     with pytest.raises(ValueError, match="must not be empty"):
+        run(a, b, case)
+
+
+def test_efc_refuses_adjacent_rows(gpu, simple):
+    """Catches K = 1 with rows 1 element apart, which TMA would read 16 bytes apart."""
+    a, b = ref.make_operand(simple, 128, 128, seed=1), ref.make_operand(simple, 128, 128, seed=2)
+    case = efc_cases.store(128, 128, torch.bfloat16, 1.0, 1.0)
+    run = efc_cases.compile_gemm(make_gemm(gpu, simple, case.epilogue), a, b, case)
+    a, b = (ref.Operand(x.data[:, :1].contiguous(), None) for x in (a, b))
+    with pytest.raises(ValueError, match="stride 1 along both"):
         run(a, b, case)
 
 
