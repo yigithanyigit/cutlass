@@ -31,12 +31,14 @@ import re
 import pytest
 import torch
 
+import cutlass
 import efc_cases
 import efc_reference as ref
 from cutlass.cutlass_dsl import CuTeDSL
 from efc_suite import *  # noqa: F403 -- the suite's tests run in this module
 from efc_suite import make_case, make_gemm, run_and_check
 from helpers.efc.dense_gemm.sm100 import DenseGemmEFC, DenseGemmEFCBlockScaled
+from helpers.efc.dense_gemm.sm103 import DenseGemmEFCBlockScaledSm103
 
 OPERATIONS = {
     "fp8": DenseGemmEFC,
@@ -129,3 +131,23 @@ def test_efc_signals_between_ctas_have_cluster_scope(gpu, operand, paired, tmp_p
     assert len(re.findall(r"mbarrier\.try_wait\S*\.cluster\.shared", ptx)) >= 3
     assert ptx.count("tcgen05.fence::after_thread_sync") >= 4
     assert ptx.count("tcgen05.fence::before_thread_sync") >= 2
+
+
+def test_efc_refuses_the_sm103_instruction(gpu, monkeypatch):
+    """Catches the K=96 MMA in a kernel for a GPU that would trap on it."""
+    monkeypatch.setattr(CuTeDSL._get_dsl().envar, "arch", "sm_100a")
+    a, b = ref.make_operand("nvfp4", 128, 256, seed=1), ref.make_operand("nvfp4", 128, 256, seed=2)
+    case = efc_cases.store(128, 128, torch.bfloat16, 1.0, 1.0)
+    gemm = DenseGemmEFCBlockScaledSm103(
+        acc_dtype=cutlass.Float32,
+        epi_dtype=cutlass.Float32,
+        use_2cta_instrs=False,
+        mma_tiler_mn=(128, 128),
+        cluster_shape_mn=(1, 1),
+        epilogue_function_configuration=case.epilogue,
+    )
+    with pytest.raises(ValueError, match="cannot run on"):
+        efc_cases.compile_gemm(gemm, a, b, case)
+    d = efc_cases.matrix(case.arguments[0])
+    with pytest.raises(cutlass.testing.CantImplementError, match="cannot run on"):
+        gemm.check_implementable(efc_cases.matrix(a.data), efc_cases.matrix(b.data), d)
