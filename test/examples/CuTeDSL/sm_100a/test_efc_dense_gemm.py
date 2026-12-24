@@ -26,11 +26,14 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+import re
+
 import pytest
 import torch
 
 import efc_cases
 import efc_reference as ref
+from cutlass.cutlass_dsl import CuTeDSL
 from efc_suite import *  # noqa: F403 -- the suite's tests run in this module
 from efc_suite import make_case, make_gemm, run_and_check
 from helpers.efc.dense_gemm.sm100 import DenseGemmEFC, DenseGemmEFCBlockScaled
@@ -97,3 +100,32 @@ def test_efc_refuses_wide_clusters_of_block_scaled_operands(gpu):
         efc_cases.compile_gemm(
             make_gemm(gpu, "mxfp8", case.epilogue, ((128, 128), False, (8, 1))), a, b, case
         )
+
+
+@pytest.mark.parametrize(
+    "operand, paired",
+    [
+        ("fp8", ((256, 128), True, (2, 1))),
+        ("nvfp4", ((256, 256), True, (2, 2))),  # one accumulator stage
+    ],
+)
+def test_efc_signals_between_ctas_have_cluster_scope(gpu, operand, paired, tmp_path, monkeypatch):
+    """Catches a signal between the CTAs of a paired MMA, or its wait, that PTX scopes to
+    one CTA: the MMA could then overwrite TMEM that the other CTA still reads.  No launch
+    shows this, because today's hardware orders the two anyway."""
+    settings = CuTeDSL._get_dsl().envar
+    monkeypatch.setattr(settings, "keep_ptx", True)
+    monkeypatch.setattr(settings, "dump_dir", str(tmp_path))
+    a, b = ref.make_operand(operand, 256, 128, seed=1), ref.make_operand(operand, 256, 128, seed=2)
+    case = efc_cases.store(256, 256, torch.bfloat16, 1.0, 1.0)
+    efc_cases.compile_gemm(make_gemm(gpu, operand, case.epilogue, paired), a, b, case)
+    (path,) = tmp_path.glob("*.ptx")
+    ptx = path.read_text()
+    arrives = re.findall(r"mbarrier\.arrive(\S*)\.shared::cluster\.b64", ptx)
+    assert len(arrives) >= 2 and all(".cluster" in scope for scope in arrives), arrives
+    # The waits for a free accumulator stage, for the last one, and before TMEM is freed.
+    # Each has a fence after it, as has the wait for a full stage, and each kind of arrive
+    # has one before it.
+    assert len(re.findall(r"mbarrier\.try_wait\S*\.cluster\.shared", ptx)) >= 3
+    assert ptx.count("tcgen05.fence::after_thread_sync") >= 4
+    assert ptx.count("tcgen05.fence::before_thread_sync") >= 2
