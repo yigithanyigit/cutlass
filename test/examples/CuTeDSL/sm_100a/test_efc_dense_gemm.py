@@ -26,6 +26,8 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+import dataclasses
+
 import pytest
 import torch
 
@@ -40,6 +42,7 @@ OPERATIONS = {
     "bf16": DenseGemmEFC,
     "fp8": DenseGemmEFC,
     "mxfp8": DenseGemmEFCBlockScaled,
+    "nvfp4": DenseGemmEFCBlockScaled,
 }
 # One row, one short of and one past each tile edge, unequal M, N and K, outputs
 # narrower than a subtile, and many tiles per CTA.  TMA needs 16-byte rows, so N is a
@@ -57,6 +60,7 @@ TILES = [
     ((128, 64), False, (1, 1)),
     ((128, 192), False, (1, 2)),
     ((256, 128), True, (2, 1)),
+    ((256, 192), True, (2, 1)),
     ((256, 256), True, (2, 2)),
 ]
 DTYPES = [torch.bfloat16, torch.float32, torch.float8_e4m3fn]
@@ -113,7 +117,7 @@ def test_efc_tiles(fmt, name, tile):
     """Catches a subtile, CTA or cluster offset, or a buffer reused too early, that only
     another tile shape has.  The last size gives each CTA at least three tiles."""
     run = None
-    for mnk in [(1, 128, 128), (257, 1056, 160), (4095, 4064, 256)]:
+    for mnk in [(1, 128, 128), (257, 1056, 160), (4095, 4064, 480)]:
         run = _run_and_check(fmt, _case(name, torch.bfloat16), mnk, tile, run)
 
 
@@ -137,7 +141,8 @@ def test_efc_extreme_values(fmt, name, dtype):
     """Catches an intermediate that overflows, underflows or turns a zero into noise."""
     run = _run_and_check(fmt, _case(name, dtype), (129, 160, 256), magnitude=0.0)
     if fmt != "fp8":  # plain fp8 has no scale to move its range
-        for magnitude in (2.0**-40, 2.0**40):
+        largest = 2.0**5 if fmt == "nvfp4" else 2.0**40  # E4M3 scales have a small range
+        for magnitude in (1 / largest, largest):
             _run_and_check(fmt, _case(name, dtype), (129, 160, 256), run=run, magnitude=magnitude)
     for level in (2.0**-100, 2.0**100):
         _run_and_check(fmt, _case(name, dtype), (129, 160, 256), run=run, level=level)
@@ -208,6 +213,24 @@ def test_efc_reduces_a_split_part(tile, major):
         run(a, ref.make_operand("fp8", n + 1, k, seed=2), case)
 
 
+@pytest.mark.parametrize("tile", [BASE_TILE, TILES[3]])
+@pytest.mark.parametrize("fmt", ["mxfp8", "nvfp4"])
+def test_efc_batches_of_block_scaled_operands(fmt, tile):
+    """Catches a batch that is read with the scale factors of another one."""
+    batch, m, n, k = 3, 257, 416, 288
+    a = [ref.make_operand(fmt, m, k, seed=i) for i in range(batch)]
+    b = [ref.make_operand(fmt, n, k, seed=9 + i) for i in range(batch)]
+    d = torch.empty(batch, m, n, device="cuda")
+    case = efc_cases.Case(lambda efc_config, D: D.store(efc_config.accum()), [d], None)
+    stacked = [
+        ref.Operand(torch.stack([x.data for x in t]), None, torch.cat([x.scales for x in t]))
+        for t in (a, b)
+    ]
+    efc_cases.compile_gemm(_gemm(fmt, case.epilogue, tile), *stacked, case)(*stacked, case)
+    for i in range(batch):
+        ref.check(d[i], lambda x: (x, x.abs()), *ref.matmul(a[i], b[i]))
+
+
 def test_efc_refuses_to_reduce_a_split_part_of_other_lanes():
     """Catches a part counted twice: with an MMA tile M of 64, two lanes hold each part."""
 
@@ -263,7 +286,7 @@ def test_efc_majors_and_batches(major, dtype, tile, via):
     assert torch.equal(col_sum.cpu().double(), product.sum(1).mT)
 
 
-@pytest.mark.parametrize("fmt", ["fp8", "mxfp8"])
+@pytest.mark.parametrize("fmt", ["fp8", "mxfp8", "nvfp4"])
 @pytest.mark.parametrize("first_n", [120, 128])
 def test_efc_refuses_misaligned_rows(first_n, fmt):
     """Catches a row that TMA cannot address, at compile time and at a later size.
@@ -342,3 +365,34 @@ def test_efc_refuses_tile_loads_of_other_tensors(of, shape, arguments):
     case = efc_cases.Case(epilogue, [d, x], None)
     with pytest.raises(ValueError, match="TILE_GMEM_LOAD"):
         efc_cases.compile_gemm(_gemm("fp8", epilogue), a, b, case)
+
+
+def _swap_scales(a, b):
+    other = ref.make_operand("mxfp8", *a.value.shape, seed=1).scales
+    return dataclasses.replace(a, scales=other.repeat(a.scales.numel() // other.numel())), b
+
+
+@pytest.mark.parametrize(
+    "of, message",
+    [
+        (_swap_scales, "scale factors"),
+        (lambda a, b: (dataclasses.replace(a, scales=a.scales[: a.scales.numel() // 2]), b), "elements"),
+        (lambda a, b: (a, ref.make_operand("mxfp8", 128, 256, seed=2)), "NVFP4"),
+        (lambda a, b: (ref.make_operand("nvfp4", 256, 48, seed=1), ref.make_operand("nvfp4", 128, 48, seed=2)), "16 bytes"),
+    ],
+    ids=["scale_type", "scale_size", "mixed", "ragged_rows"],
+)
+def test_efc_refuses_wrong_nvfp4_operands(of, message):
+    """Catches scale factors or rows that the kernel would read as something else."""
+    a, b = of(ref.make_operand("nvfp4", 256, 256, seed=1), ref.make_operand("nvfp4", 128, 256, seed=2))
+    case = efc_cases.store(256, 128, torch.bfloat16, 1.0, 1.0)
+    with pytest.raises(ValueError, match=message):
+        efc_cases.compile_gemm(_gemm("nvfp4", case.epilogue), a, b, case)
+
+
+def test_efc_refuses_wide_clusters_of_block_scaled_operands():
+    """Catches a scale-factor atom split over 8 CTAs, which faults on the GPU."""
+    a, b = ref.make_operand("mxfp8", 128, 128, seed=1), ref.make_operand("mxfp8", 128, 128, seed=2)
+    case = efc_cases.store(128, 128, torch.bfloat16, 1.0, 1.0)
+    with pytest.raises(ValueError, match="at most 4"):
+        efc_cases.compile_gemm(_gemm("mxfp8", case.epilogue, ((128, 128), False, (8, 1))), a, b, case)
