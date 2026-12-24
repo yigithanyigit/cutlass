@@ -122,7 +122,9 @@ def test_efc_tiles(fmt, name, tile):
     "via", [Transport.TMA, Transport.SYNC_GMEM_LOAD, Transport.ASYNC_GMEM_LOAD]
 )
 def test_efc_vector_transports(via, tile):
-    """Catches a transport that reads a vector of the wrong tile or past its end."""
+    """Catches a transport that reads a vector of the wrong tile or past its end.
+
+    The other tests load vectors with the default, TILE_GMEM_LOAD."""
     run = None
     for mnk in SIZES:
         run = _run_and_check("fp8", _case("vectors", torch.bfloat16, via=via), mnk, tile, run)
@@ -227,10 +229,11 @@ def test_efc_refuses_to_reduce_a_split_part_of_other_lanes():
 @pytest.mark.parametrize("major", ["m", "n"])
 def test_efc_majors_and_batches(major, dtype, tile, via):
     """Catches a mixed-up axis, batch or stride: outputs with contiguous columns or rows,
-    three batches, and reductions into vectors whose elements are not adjacent."""
+    three batches, and vectors read and reduced whose elements are not adjacent."""
 
-    def epilogue(efc_config, D, row_max, col_sum):
-        value = efc_config.accum()
+    def epilogue(efc_config, D, sign, bias, row_max, col_sum):
+        value = efc_config.accum() * sign.remap_modes[0, :, 1].load()
+        value = value + bias.remap_modes[:, 0, 1].load()
         D.store(value, via=via)
         row_max.remap_modes[0, :, 1].reduce(value, op=efc_config.MAX)
         col_sum.remap_modes[:, 0, 1].reduce(value, op=efc_config.ADD)
@@ -238,7 +241,9 @@ def test_efc_majors_and_batches(major, dtype, tile, via):
     batch, m, n, k = 3, 136, 160, 128
     generator = torch.Generator().manual_seed(1)
     a, b = (torch.randint(-1, 2, (batch, x, k), generator=generator).double() for x in (m, n))
-    product = a @ b.mT  # small integers: every result is exact
+    sign = torch.randint(-1, 2, (m, batch), generator=generator).double()
+    bias = torch.randint(-9, 9, (n, batch), generator=generator).double()
+    product = (a @ b.mT) * sign.mT[:, :, None] + bias.mT[:, None]  # small integers: exact
     a, b = (ref.Operand(x.to(torch.float8_e4m3fn), x) for x in (a, b))
 
     if major == "m":
@@ -247,7 +252,10 @@ def test_efc_majors_and_batches(major, dtype, tile, via):
         d = torch.empty(batch, m, n, dtype=dtype, device="cuda")
     row_max = torch.full((m, batch), -torch.inf, device="cuda")
     col_sum = torch.zeros(n, batch, device="cuda")
-    vectors = [from_dlpack(x, assumed_align=4).mark_layout_dynamic() for x in (row_max, col_sum)]
+    vectors = [
+        from_dlpack(x, assumed_align=4).mark_layout_dynamic()
+        for x in (sign.float().cuda(), bias.float().cuda(), row_max, col_sum)
+    ]
     case = efc_cases.Case(epilogue, [d, *vectors], None)
     efc_cases.compile_gemm(_gemm("fp8", epilogue, tile), a, b, case)(a, b, case)
     assert torch.equal(d.cpu().double(), product)
@@ -313,3 +321,24 @@ def test_efc_refuses_what_tma_cannot_address(which, of, message):
 def test_efc_one_row_of_any_pitch():
     """Catches a refusal, or a use, of the 120-byte stride of the only row."""
     _run_and_check("fp8", _case("swiglu", torch.bfloat16), (1, 120, 128))
+
+
+@pytest.mark.parametrize(
+    "of, shape, arguments",
+    [
+        (lambda t: t, (128, 128), {}),
+        (lambda t: t.remap_modes[:, :, :], (1,), {}),
+        (lambda t: t.remap_modes[0, :, :], (128,), {"num_bits_per_copy": 128}),
+    ],
+)
+def test_efc_refuses_tile_loads_of_other_tensors(of, shape, arguments):
+    """Catches a matrix or a scalar taken for a vector, and an ignored copy width."""
+
+    def epilogue(efc_config, D, x):
+        D.store(efc_config.accum() + of(x).load(via=Transport.TILE_GMEM_LOAD, **arguments))
+
+    a, b = ref.make_operand("fp8", 128, 128, seed=1), ref.make_operand("fp8", 128, 128, seed=2)
+    d, x = torch.zeros(128, 128, device="cuda"), torch.zeros(shape, device="cuda")
+    case = efc_cases.Case(epilogue, [d, x], None)
+    with pytest.raises(ValueError, match="TILE_GMEM_LOAD"):
+        efc_cases.compile_gemm(_gemm("fp8", epilogue), a, b, case)

@@ -134,6 +134,36 @@ def residual(m, n, dtype, scale, level):
     return Case(epilogue, [c, d, aux, alpha], check)
 
 
+def mixed(m, n, dtype, scale, level):
+    """Catches inputs that disturb each other: a matrix staged by TMA, vectors of two
+    types, one of them read twice, and a scalar in GMEM, with two kinds of stores."""
+
+    def epilogue(efc_config, C, D, Aux, alpha, row, col):
+        value = efc_config.accum() * alpha.remap_modes[:, :, :].load()
+        D.store(value * row.remap_modes[0, :, :].load() + C.load())
+        value = value + row.remap_modes[0, :, :].load() * col.remap_modes[:, 0, :].load()
+        Aux.store(value, via=efc_config.SYNC_GMEM_STORE)
+
+    c = (_normal((m, n), 14) * level).to(dtype)
+    d, aux = _output(m, n, dtype), _output(m, n, torch.float32)
+    alpha, row = torch.tensor([scale], dtype=torch.float32, device="cuda"), _normal(m, 11)
+    col = _normal(n, 12, torch.float8_e4m3fn)
+    outer = row.double()[:, None] * col.double()[None, :]
+
+    def check(p, e):
+        def reference(x):
+            value = x * alpha.double() * row.double()[:, None]
+            return value + c.double(), value.abs() + c.double().abs()
+
+        def aux_reference(x):
+            return x * alpha.double() + outer, (x * alpha.double()).abs() + outer.abs()
+
+        ref.check(d, reference, p, e)
+        ref.check(aux, aux_reference, p, e)
+
+    return Case(epilogue, [c, d, aux, alpha, row, col], check)
+
+
 def swiglu(m, n, dtype, scale, level):
     """Catches a gate paired with the wrong column."""
 
@@ -204,7 +234,7 @@ def reductions(m, n, dtype, scale, level):
     return Case(epilogue, [d, *(view for _, view in targets), alpha, offset], check)
 
 
-CASES = {f.__name__: f for f in (store, scalar, vectors, residual, swiglu, reductions)}
+CASES = {f.__name__: f for f in (store, scalar, vectors, residual, mixed, swiglu, reductions)}
 
 
 def matrix(t):
