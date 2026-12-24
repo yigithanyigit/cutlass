@@ -234,3 +234,22 @@ def check(got, epilogue, product, bound, ops: int = 8):
             f"got {got[first].item()}, expected {value[first].item()} "
             f"+- {allowed[first].item()}"
         )
+
+
+def check_reduction(got, value, fold, dims, bound, roundings):
+    """Assert a reduction of ``value`` over ``dims``.
+
+    ``bound`` is the error of one reduced element.  A sum also rounds after every
+    addition, so it adds ``roundings`` units of the sum of magnitudes, where
+    ``roundings`` is the longest chain of additions an element goes through.
+    """
+    if fold == "add":
+        expected = value.sum(dims)
+        allowed = bound.sum(dims) + roundings * _U32 * value.abs().sum(dims)
+    else:
+        expected = value.amax(dims) if fold == "max" else value.amin(dims)
+        allowed = bound.amax(dims)
+    error = (got.double().view_as(expected) - expected).abs()
+    assert (error <= allowed).all(), (
+        f"{fold} over {dims}: error {error.max().item()}, allowed {allowed.min().item()}"
+    )

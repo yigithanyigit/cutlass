@@ -42,8 +42,6 @@ import cutlass
 import efc_reference as ref
 from cutlass.cute.runtime import from_dlpack
 
-ALPHA = 0.37
-
 
 @dataclasses.dataclass
 class Case:
@@ -59,16 +57,21 @@ def _normal(shape, seed, dtype=torch.float32):
     return torch.randn(shape, generator=g, dtype=torch.float32).to(dtype).cuda()
 
 
-def _wide(x):
-    return x.double()
-
-
 def _output(m, n, dtype):
     # NaN, so an element the kernel does not write is wrong whatever its expected value.
     return torch.full((m, n), torch.nan, dtype=dtype, device="cuda")
 
 
-def store(m, n, dtype, scale):
+def _as_fp32(x):
+    """The value of a Python scalar once the kernel receives it."""
+    return torch.tensor(x, dtype=torch.float32).item()
+
+
+# Every case takes the output shape and type, the ``scale`` that brings the accumulator
+# to magnitude ``level``, and ``level`` itself for the other terms of a sum.
+
+
+def store(m, n, dtype, scale, level):
     """Catches a wrong MMA, scale-factor or store layout."""
 
     def epilogue(efc_config, D):
@@ -78,21 +81,19 @@ def store(m, n, dtype, scale):
     return Case(epilogue, [d], lambda p, e: ref.check(d, lambda x: (x, x.abs()), p, e))
 
 
-def scalar(m, n, dtype, scale):
+def scalar(m, n, dtype, scale, level):
     """Catches a dropped or doubled scalar."""
 
     def epilogue(efc_config, D, alpha):
         D.store(efc_config.accum() * alpha)
 
-    d, alpha = _output(m, n, dtype), ALPHA * scale
-    # The kernel receives alpha as fp32.
-    a = torch.tensor(alpha, dtype=torch.float32).double()
+    d, alpha = _output(m, n, dtype), _as_fp32(scale)
     return Case(
-        epilogue, [d, alpha], lambda p, e: ref.check(d, lambda x: (x * a, (x * a).abs()), p, e)
+        epilogue, [d, alpha], lambda p, e: ref.check(d, lambda x: (x * alpha, (x * alpha).abs()), p, e)
     )
 
 
-def vectors(m, n, dtype, scale, **transport):
+def vectors(m, n, dtype, scale, level, **transport):
     """Catches swapped rows and columns, a vector of the wrong tile, a dropped input."""
 
     def epilogue(efc_config, D, row_scale, col_scale, col_bias):
@@ -102,16 +103,16 @@ def vectors(m, n, dtype, scale, **transport):
 
     d = _output(m, n, dtype)
     r, c = _normal(m, 11) * scale, _normal(n, 12)
-    b = _normal(n, 13, torch.bfloat16)
+    b = (_normal(n, 13) * level).bfloat16()
 
     def reference(x):
-        scaled = x * _wide(r)[:, None] * _wide(c)[None, :]
-        return scaled + _wide(b)[None, :], scaled.abs() + _wide(b).abs()[None, :]
+        scaled = x * r.double()[:, None] * c.double()[None, :]
+        return scaled + b.double()[None, :], scaled.abs() + b.double().abs()[None, :]
 
     return Case(epilogue, [d, r, c, b], lambda p, e: ref.check(d, reference, p, e))
 
 
-def residual(m, n, dtype, scale):
+def residual(m, n, dtype, scale, level):
     """Catches a full-size input read from the wrong subtile, and a lost second output."""
 
     def epilogue(efc_config, C, D, Aux, alpha):
@@ -119,54 +120,108 @@ def residual(m, n, dtype, scale):
         Aux.store(value)
         D.store(efc_config.relu(value) + C.load())
 
-    c = _normal((m, n), 14, dtype)
-    d, aux = _output(m, n, dtype), _output(m, n, dtype)
-    alpha = ALPHA * scale
-    a = torch.tensor(alpha, dtype=torch.float32).double()
+    c = (_normal((m, n), 14) * level).to(dtype)
+    d, aux, alpha = _output(m, n, dtype), _output(m, n, dtype), _as_fp32(scale)
+
+    def reference(x):
+        value = x * alpha
+        return value.clamp(min=0) + c.double(), value.abs() + c.double().abs()
 
     def check(p, e):
-        ref.check(aux, lambda x: (x * a, (x * a).abs()), p, e)
-        ref.check(
-            d,
-            lambda x: ((x * a).clamp(min=0) + _wide(c), (x * a).abs() + _wide(c).abs()),
-            p,
-            e,
-        )
+        ref.check(aux, lambda x: (x * alpha, (x * alpha).abs()), p, e)
+        ref.check(d, reference, p, e)
 
     return Case(epilogue, [c, d, aux, alpha], check)
 
 
-def swiglu(m, n, dtype, scale):
+def swiglu(m, n, dtype, scale, level):
     """Catches a gate paired with the wrong column."""
 
     def epilogue(efc_config, D, alpha):
         gate, up = efc_config.accum_split(2)
         D.store(up * alpha * efc_config.silu(gate * alpha))
 
-    d, alpha = _output(m, n // 2, dtype), ALPHA * scale
-    a = torch.tensor(alpha, dtype=torch.float32).double()
+    d, alpha = _output(m, n // 2, dtype), _as_fp32(scale)
 
     def reference(x):
-        gate, up = x[:, 0::2] * a, x[:, 1::2] * a
-        # exp's relative error grows with its argument, |gate| units in the last place.
-        return up * gate * torch.sigmoid(gate), (up * gate).abs() * (1 + gate.abs())
+        gate, up = x[:, 0::2] * alpha, x[:, 1::2] * alpha
+        sigmoid = torch.sigmoid(gate)
+        value = up * gate * sigmoid
+        # An error of one unit in exp's argument moves the sigmoid by |gate| (1 - sigmoid)
+        # units, and fp32 flushes a sigmoid below 2^-126 to zero.
+        error = value.abs() * (1 + (1 - sigmoid) * gate.abs())
+        return value, torch.where(sigmoid < 2.0**-126, value.abs() * 2.0**24, error)
 
     return Case(epilogue, [d, alpha], lambda p, e: ref.check(d, reference, p, e))
 
 
-CASES = {f.__name__: f for f in (store, scalar, vectors, residual, swiglu)}
+_GUARD = 256  # one tile edge: what a kernel that ignores the output bounds would touch
+
+
+def _reduction_target(size, start):
+    """A destination holding ``start``, followed by elements the kernel must not touch."""
+    buffer = torch.full((size + _GUARD,), 123.0, device="cuda")
+    buffer[:size] = start
+    return buffer, buffer[:size]
+
+
+def reductions(m, n, dtype, scale, level):
+    """Catches a partial tile whose elements past the output are folded in or written."""
+
+    def epilogue(efc_config, D, total, low, high, col_sum, row_max, alpha, offset):
+        value = efc_config.accum() * alpha + offset
+        D.store(value)
+        total.remap_modes[:, :, :].reduce(value, op=efc_config.ADD)
+        low.remap_modes[:, :, :].reduce(value, op=efc_config.MIN)
+        high.remap_modes[:, :, :].reduce(value, op=efc_config.MAX)
+        col_sum.remap_modes[:, 0, :].reduce(value, op=efc_config.ADD)
+        row_max.remap_modes[0, :, :].reduce(value, op=efc_config.MAX)
+
+    d, alpha, offset = _output(m, n, dtype), _as_fp32(scale), _as_fp32(-7.0 * level)
+    targets = [
+        _reduction_target(size, start)
+        for size, start in ((1, 0.0), (1, torch.inf), (1, -torch.inf), (n, 0.0), (m, -torch.inf))
+    ]
+
+    def check(p, e):
+        def reference(x):
+            return x * alpha + offset, (x * alpha).abs() + abs(offset)
+
+        ref.check(d, reference, p, e)
+        value, largest = reference(p)
+        bound = e * abs(alpha) + 4 * 2.0**-24 * largest
+        total, low, high, col_sum, row_max = (view for _, view in targets)
+        # A CTA folds a subtile of at least 64x16 elements before its atomic.
+        depth = 128 + m * n / (64 * 16)
+        ref.check_reduction(total, value, "add", (0, 1), bound, depth)
+        ref.check_reduction(low, value, "min", (0, 1), bound, 0)
+        ref.check_reduction(high, value, "max", (0, 1), bound, 0)
+        ref.check_reduction(col_sum, value, "add", (0,), bound, m)
+        ref.check_reduction(row_max, value, "max", (1,), bound, 0)
+        for buffer, view in targets:
+            assert (buffer[view.numel() :] == 123.0).all(), "wrote past a reduction target"
+
+    return Case(epilogue, [d, *(view for _, view in targets), alpha, offset], check)
+
+
+CASES = {f.__name__: f for f in (store, scalar, vectors, residual, swiglu, reductions)}
 
 
 def matrix(t):
-    """(rows, columns) as the (M, N, L) tensor EFC takes, row-major with a dynamic layout."""
-    t = t.unsqueeze(0).permute(1, 2, 0)
-    return from_dlpack(t, assumed_align=16).mark_layout_dynamic(leading_dim=1)
+    """(rows, columns) or (batch, rows, columns) as the (M, N, L) tensor EFC takes.
+
+    Rows or columns may be contiguous; the layout is dynamic."""
+    t = (t if t.dim() == 3 else t.unsqueeze(0)).permute(1, 2, 0)
+    return from_dlpack(t, assumed_align=16).mark_layout_dynamic()
 
 
 def _argument(x):
     if not isinstance(x, torch.Tensor):
         return x
-    return matrix(x) if x.dim() == 2 else from_dlpack(x, assumed_align=16)
+    if x.dim() > 1:
+        return matrix(x)
+    vector = from_dlpack(x, assumed_align=16)
+    return vector if x.numel() == 1 else vector.mark_layout_dynamic()
 
 
 def _mainloop_arguments(a: ref.Operand, b: ref.Operand):
