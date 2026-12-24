@@ -35,6 +35,7 @@ through a separately written fp64 epilogue, and rounded once to the output type.
 
 import dataclasses
 import itertools
+import math
 
 import torch
 
@@ -117,19 +118,25 @@ def _integers(low, high, shape, generator):
 
 
 def make_operand(fmt: str, rows: int, k: int, seed: int, magnitude: float = 1.0) -> Operand:
-    """Random codes of one input format.  ``magnitude`` moves the scales (or the
-    values, where the format has none) by a power of two."""
+    """Random codes of one input format.  ``magnitude`` moves the scales, or the bf16
+    values, by a power of two; plain fp8 has a fixed range and takes only 0 or 1."""
+    if magnitude == 0:
+        ones = make_operand(fmt, rows, k, seed)
+        return dataclasses.replace(
+            ones, data=torch.zeros_like(ones.data), value=torch.zeros_like(ones.value)
+        )
     g = torch.Generator().manual_seed(seed)
     if fmt == "bf16":
         data = (torch.randn(rows, k, generator=g) * magnitude).bfloat16()
         return Operand(data, data.double())
     if fmt == "fp8":
+        assert magnitude == 1
         # Exponent fields 4 to 10: a wide range without one element deciding the sum.
         codes = _integers(4 << 3, 11 << 3, (rows, k), g) | _integers(0, 2, (rows, k), g) << 7
         return Operand(codes.view(torch.float8_e4m3fn), decode_e4m3(codes))
     if fmt == "mxfp8":
         codes = _integers(4 << 3, 11 << 3, (rows, k), g) | _integers(0, 2, (rows, k), g) << 7
-        shift = int(torch.tensor(magnitude).log2())
+        shift = int(math.log2(magnitude))
         scales = _integers(124 + shift, 131 + shift, (rows, -(-k // 32)), g)
         value = decode_e4m3(codes) * decode_e8m0(scales).repeat_interleave(32, 1)[:, :k]
         return Operand(
@@ -139,7 +146,7 @@ def make_operand(fmt: str, rows: int, k: int, seed: int, magnitude: float = 1.0)
         )
     if fmt == "nvfp4":
         codes = _integers(0, 16, (rows, k), g)
-        shift = int(torch.tensor(magnitude).log2())
+        shift = int(math.log2(magnitude))
         scales = _integers(5 + shift << 3, 10 + shift << 3, (rows, -(-k // 16)), g)
         value = decode_fp4(codes) * decode_e4m3(scales).repeat_interleave(16, 1)[:, :k]
         return Operand(
@@ -176,7 +183,8 @@ def round_to(value: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
 
 def _ulp(value: torch.Tensor, precision: int, min_exponent: int) -> torch.Tensor:
     _, exponent = torch.frexp(value)  # value = m * 2**exponent, 0.5 <= |m| < 1
-    return torch.exp2((exponent - 1).clamp(min=min_exponent).double() - (precision - 1))
+    exponent = torch.where(value == 0, min_exponent, exponent - 1).clamp(min=min_exponent)
+    return torch.exp2(exponent.double() - (precision - 1))
 
 
 def _round_binary(value, precision, min_exponent, largest):

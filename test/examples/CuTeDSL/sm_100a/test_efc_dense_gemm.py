@@ -67,20 +67,38 @@ def _k(fmt, k):
     return k if fmt != "nvfp4" else (k + 31) // 32 * 32
 
 
+def _run_and_check(fmt, name, dtype, mnk, run=None, magnitude=1.0, **gemm_options):
+    """Launch one case, compile it first unless ``run`` is given, and check it in fp64."""
+    m, n, k = mnk
+    k = _k(fmt, k)
+    a = ref.make_operand(fmt, m, k, seed=1, magnitude=magnitude)
+    b = ref.make_operand(fmt, n, k, seed=2, magnitude=magnitude)
+    product, bound = ref.matmul(a, b)
+    # Bring the scaled accumulator near one, where the activations bend.
+    scale = float(1 / product.square().mean().sqrt()) if magnitude else 1.0
+    case = efc_cases.CASES[name](m, n, dtype, scale)
+    if run is None:
+        run = efc_cases.compile_gemm(_gemm(fmt, case.epilogue, **gemm_options), a, b, case)
+    run(a, b, case)
+    case.check(product, bound)
+    return run
+
+
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("name", efc_cases.CASES)
 @pytest.mark.parametrize("fmt", OPERATIONS)
 def test_efc_matches_fp64(fmt, name, dtype):
     """One compiled kernel gives the fp64 result, rounded once, at every size."""
     run = None
-    for m, n, k in SIZES:
-        k = _k(fmt, k)
-        a, b = ref.make_operand(fmt, m, k, seed=1), ref.make_operand(fmt, n, k, seed=2)
-        product, bound = ref.matmul(a, b)
-        # Bring the scaled accumulator near one, where the activations bend.
-        scale = float(1 / product.square().mean().sqrt())
-        case = efc_cases.CASES[name](m, n, dtype, scale)
-        if run is None:
-            run = efc_cases.compile_gemm(_gemm(fmt, case.epilogue), a, b, case)
-        run(a, b, case)
-        case.check(product, bound)
+    for mnk in SIZES:
+        run = _run_and_check(fmt, name, dtype, mnk, run)
+
+
+@pytest.mark.parametrize("magnitude", [0.0, 2.0**-40, 2.0**40])
+@pytest.mark.parametrize("name", efc_cases.CASES)
+@pytest.mark.parametrize("fmt", OPERATIONS)
+def test_efc_extreme_values(fmt, name, magnitude):
+    """Catches an intermediate that overflows, underflows or turns a zero into noise."""
+    if fmt == "fp8" and magnitude:
+        pytest.skip("Plain fp8 has no scale to move its range")
+    _run_and_check(fmt, name, torch.bfloat16, (129, 144, 256), magnitude=magnitude)
