@@ -35,12 +35,16 @@ two-CTA MMA, cluster).
 
 import dataclasses
 import itertools
+import os
+import subprocess
+import sys
 
 import pytest
 import torch
 
 import cutlass
 import efc_cases
+import efc_memcheck
 import efc_random
 import efc_reference as ref
 from cutlass.cute.runtime import from_dlpack
@@ -147,6 +151,20 @@ def test_efc_vector_transports(gpu, simple, via, tile):
         run = run_and_check(
             gpu, simple, make_case("vectors", torch.bfloat16, via=via), mnk, tile, run
         )
+
+
+def test_efc_async_loads_stay_inside(gpu):
+    """Catches a cp.async copy past the end of the tensor, in the last tile of M or N.  The
+    tensors end at unmapped memory; a fault ends the CUDA context, hence the child."""
+    operation = gpu.OPERATIONS["fp8"]
+    child = subprocess.run(
+        [sys.executable, efc_memcheck.__file__, operation.__module__, operation.__name__],
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
+        capture_output=True,
+        text=True,
+        timeout=300,
+    )
+    assert child.returncode == 0, child.stdout + child.stderr[-2000:]
 
 
 @pytest.mark.parametrize("dtype", DTYPES)

@@ -404,46 +404,51 @@ def epilogue_gmem_copy_and_partition_async(
     )
     mC_mnl = cute.make_tensor(aligned_iter, new_layout)
 
-    # ``local_tile`` by the MMA tiler gives the 2-CTA tile
-    # ``(bM, bN, tiles_m, tiles_n, tiles_l)``.
-    gC_mnl = cute.local_tile(
-        mC_mnl,
-        cute.slice_(self.mma_tiler, (None, None, 0)),
-        (None, None, None),
-    )
-    # Select this CTA's M-slice of the 2-CTA tile (a no-op for a 1-CTA
-    # MMA), matching the per-CTA accumulator the consumer iterates.
-    # ``zipped_divide`` by the per-CTA bM splits ``gC_mnl``'s leading mode
-    # into ``(cta_bM, cta_group_size)``; the coord keeps every "rest" mode
-    # (the remaining ``cta_group_size, bN, tiles_m, tiles_n, tiles_l``) and
-    # selects this CTA's chunk via its V-coord.
-    cta_m = self.cta_tile_shape_mnk[0]
-    cta_group_size = self.mma_tiler[0] // cta_m
-    gC_mnl = cute.local_tile(
-        gC_mnl,
-        (cta_m,),
-        (cute.arch.block_idx()[0] % cta_group_size, None, None, None, None),
-    )
-    # ``flat_divide`` by ``epi_tile`` splits the per-CTA ``(bM, bN)`` into
-    # the per-sub-tile extent and the sub-tile grid:
-    #   (EPI_TILE_M, EPI_TILE_N, EPI_M, EPI_N, tiles_m, tiles_n, tiles_l)
-    gC_epi = cute.flat_divide(gC_mnl, epi_tile)
     thr_copy_g2s = tiled_copy_g2s.get_slice(lane_idx)
-    # The TiledCopy tiler == one EPI_TILE, so ``partition_S`` adds no
-    # per-thread iteration: the ``M_iter`` / ``N_iter`` modes it would
-    # otherwise insert between the copy unit and the sub-tile grid are
-    # both 1.  partition_S yields, for gmem,
-    #   ((atom_v, rest_v), 1, 1, EPI_M, EPI_N, tiles_m, tiles_n, tiles_l)
-    # and for smem, ((atom_v, rest_v), 1, 1, STAGES).  Index the two
-    # size-1 modes out to land on ``(copy_unit, EPI_M, EPI_N, tiles...)``
-    # and ``(copy_unit, STAGES)`` -- the shapes
-    # ``prepare_tensor_load_for_subtiles`` / ``load_tensor_subtiles``
-    # consume, identical to the TMA path's ``tma_partition`` output.
-    bGS_gC = thr_copy_g2s.partition_S(gC_epi)[
-        (None, 0, 0, None, None, None, None, None)
-    ]
+
+    def partition(mnl):
+        # ``local_tile`` by the MMA tiler gives the 2-CTA tile
+        # ``(bM, bN, tiles_m, tiles_n, tiles_l)``.
+        gC_mnl = cute.local_tile(
+            mnl,
+            cute.slice_(self.mma_tiler, (None, None, 0)),
+            (None, None, None),
+        )
+        # Select this CTA's M-slice of the 2-CTA tile (a no-op for a 1-CTA
+        # MMA), matching the per-CTA accumulator the consumer iterates.
+        # ``zipped_divide`` by the per-CTA bM splits ``gC_mnl``'s leading mode
+        # into ``(cta_bM, cta_group_size)``; the coord keeps every "rest" mode
+        # (the remaining ``cta_group_size, bN, tiles_m, tiles_n, tiles_l``) and
+        # selects this CTA's chunk via its V-coord.
+        cta_m = self.cta_tile_shape_mnk[0]
+        cta_group_size = self.mma_tiler[0] // cta_m
+        gC_mnl = cute.local_tile(
+            gC_mnl,
+            (cta_m,),
+            (cute.arch.block_idx()[0] % cta_group_size, None, None, None, None),
+        )
+        # ``flat_divide`` by ``epi_tile`` splits the per-CTA ``(bM, bN)`` into
+        # the per-sub-tile extent and the sub-tile grid:
+        #   (EPI_TILE_M, EPI_TILE_N, EPI_M, EPI_N, tiles_m, tiles_n, tiles_l)
+        gC_epi = cute.flat_divide(gC_mnl, epi_tile)
+        # The TiledCopy tiler == one EPI_TILE, so ``partition_S`` adds no
+        # per-thread iteration: the ``M_iter`` / ``N_iter`` modes it would
+        # otherwise insert between the copy unit and the sub-tile grid are
+        # both 1.  partition_S yields, for gmem,
+        #   ((atom_v, rest_v), 1, 1, EPI_M, EPI_N, tiles_m, tiles_n, tiles_l)
+        # and for smem, ((atom_v, rest_v), 1, 1, STAGES).  Index the two
+        # size-1 modes out to land on ``(copy_unit, EPI_M, EPI_N, tiles...)``
+        # and ``(copy_unit, STAGES)`` -- the shapes
+        # ``prepare_tensor_load_for_subtiles`` / ``load_tensor_subtiles``
+        # consume, identical to the TMA path's ``tma_partition`` output.
+        return thr_copy_g2s.partition_S(gC_epi)[
+            (None, 0, 0, None, None, None, None, None)
+        ]
+
     bGS_sC = thr_copy_g2s.partition_D(sC)[(None, 0, 0, None)]
-    return tiled_copy_g2s, bGS_sC, bGS_gC
+    # The coordinates of the copied elements, for the predicate of partial tiles.
+    bGS_cC = partition(cute.make_identity_tensor(raw_gmem_tensor.shape))
+    return tiled_copy_g2s, bGS_sC, partition(mC_mnl), bGS_cC
 
 
 def epilogue_gmem_copy_and_partition_non_tma(

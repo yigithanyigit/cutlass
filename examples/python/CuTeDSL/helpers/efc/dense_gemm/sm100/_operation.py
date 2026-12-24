@@ -1355,6 +1355,7 @@ class _DenseGemmEFCKernel(_DenseGemmEFCKernelBase):
         """Setup the pipelines reading the EFC supplemental tensors."""
         self.bGS_sC = {}
         self.bGS_gC_partitioned = {}
+        self.bGS_cC_partitioned = {}
         # cp.async TiledCopy per ``ASYNC_GMEM_LOAD`` tensor; consumed
         # in ``load_tensor_subtiles`` to issue the per-subtile copies.
         self.tiled_copy_g2s = {}
@@ -1390,6 +1391,7 @@ class _DenseGemmEFCKernel(_DenseGemmEFCKernelBase):
                     self.tiled_copy_g2s[tensor_name],
                     self.bGS_sC[tensor_name],
                     self.bGS_gC_partitioned[tensor_name],
+                    self.bGS_cC_partitioned[tensor_name],
                 ) = self.operation.epilogue_gmem_copy_and_partition_async(
                     lane_idx,
                     self.parameter[f"{tensor_name}_async_load_atom"],
@@ -1441,6 +1443,26 @@ class _DenseGemmEFCKernel(_DenseGemmEFCKernelBase):
         return cute.group_modes(tile, 1, cute.rank(tile))[(None, subtile_idx)]
 
     @trace_in_mlir
+    def async_load_predicate(self, tensor_name, subtile_idx):
+        """One flag per copied vector: whether its first element lies inside the tensor.
+        A TMA load has this check in hardware."""
+        coordinates = self.bGS_cC_partitioned[tensor_name][
+            (None, None, None, *self.load_tile_coord_mnl)
+        ]
+        coordinates = cute.group_modes(coordinates, 1, cute.rank(coordinates))
+        width = self.efc.parameter_attributes[tensor_name].num_bits_per_copy or 128
+        vectors = self.split_vectors(
+            coordinates[(None, subtile_idx)],
+            width // self.efc.jit.tensor_dtype[tensor_name].width,
+        )
+        shape = self.parameter[f"{tensor_name}_gmem_tensor_read"].shape
+        num_vectors = cute.size(vectors.shape[0][1])
+        pred = cute.make_rmem_tensor((num_vectors,), cutlass.Boolean)
+        for i in cutlass.range_constexpr(num_vectors):
+            pred[i] = cute.elem_less(vectors[((0, i),)], shape)
+        return pred
+
+    @trace_in_mlir
     def load_tensor_subtiles(self, subtile_idx, c_pipeline, c_pipeline_producer_state):
         """Load the subtiles of the EFC tensors."""
 
@@ -1487,6 +1509,7 @@ class _DenseGemmEFCKernel(_DenseGemmEFCKernelBase):
                     self.tiled_copy_g2s[tensor_name],
                     src,
                     self.bGS_sC[tensor_name][(None, c_pipeline_producer_state.index)],
+                    pred=self.async_load_predicate(tensor_name, subtile_idx),
                 )
                 return
             # TMA-staged read: hardware-async GMEM -> SMEM through the
