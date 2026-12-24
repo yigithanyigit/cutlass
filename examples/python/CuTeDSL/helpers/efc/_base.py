@@ -725,13 +725,22 @@ class EFC(typing.Generic[JITT, KernelT]):
         log(f"{TAB}{self.read_tensor_names = }")
         log(f"{TAB}{self.written_tensor_names = }")
         log(f"{TAB}{self.remapped_tensor_names = }")
-        # The epilogue parameters whose tensors TMA moves.
-        self.tma_parameter_names = {
-            self.parameter_attributes[name].mapped_source or name
-            for name in self.used_tensor_names
-            if self.parameter_attributes[name].transport is Transport.TMA
-            and self.parameter_attributes[name].reduce_op is None
-            and not self.parameter_attributes[name].degenerate_to_scalar
+        # The epilogue parameters whose tensors TMA moves,
+        # and the modes of each that map to M and N of the output tile.
+        self.tma_tile_modes = {
+            (
+                attributes.mapped_source or name,
+                tuple(
+                    m
+                    for m in (attributes.source_mode_map or (0, 1))[:2]
+                    if m is not True
+                ),
+            )
+            for name, attributes in self.parameter_attributes.items()
+            if name in self.used_tensor_names
+            and attributes.transport is Transport.TMA
+            and attributes.reduce_op is None
+            and not attributes.degenerate_to_scalar
         }
 
         # Validate reduce destinations: each one must resolve to a

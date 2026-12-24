@@ -1875,7 +1875,7 @@ class DenseGemmEFC:
         # written tensor with the biggest element_type to set up all the tiling
         # heuristics and epilogue store pipeline.
         self.d_name_bigger = self.efc.jit.written_tensor_name_with_bigger_element_type()
-        d = self.efc.jit.parameter[self.d_name_bigger]
+        d = self.efc.jit.get_remapped_tensor_or_itself(self.d_name_bigger)
         self.d_dtype: type[cutlass.Numeric] = d.element_type
         self.d_layout = cutlass.tensor_utils.LayoutEnum.from_tensor(d)
         log(f"d{self.d_name_bigger} = {d!s}")
@@ -4149,9 +4149,9 @@ class DenseGemmEFC:
         check_tma_strides("B", b)
         names = self.efc.epilogue_parameter_names
         supplemental = dict(zip(names, arguments[-len(names) :]))
+        for name, tile_modes in self.efc.tma_tile_modes:
+            check_tma_strides(name, supplemental[name], tile_modes)
         for name, argument in supplemental.items():
-            if name in self.efc.tma_parameter_names:
-                check_tma_strides(name, argument)
             output_name = self.efc.parameter_attributes[name].scales_of
             if output_name is not None:
                 output = supplemental[output_name]
