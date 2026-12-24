@@ -35,6 +35,7 @@ import efc_cases
 import efc_reference as ref
 import torch
 from cutlass.cutlass_dsl import CuTeDSL
+from efc_groups import *  # noqa: F403
 from efc_suite import *  # noqa: F403 -- the suite's tests run in this module
 from efc_suite import make_gemm
 from helpers.efc.dense_gemm.sm100 import DenseGemmEFC

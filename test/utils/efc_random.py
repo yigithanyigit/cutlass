@@ -57,10 +57,12 @@ class _Program:
     """``kernel`` steps act on the epilogue's value; ``fp64`` steps on the value and on the
     largest magnitude that an operation so far had."""
 
-    def __init__(self, seed, m, n):
+    def __init__(self, seed, m, n, with_groups):
         self.random, self.m, self.n = random.Random(seed), m, n
         self.tensors, self.kernel, self.fp64, self.steps = [], [], [], []
         kinds = [self.scale, self.bias, self.activation, self.swap, self.rotate, self.table]
+        kinds += [self.condition] + [self.normalize] * 3 * with_groups
+        self.has_matrix, self.group = False, None
         for kind in self.random.choices(kinds, k=self.random.randint(3, 6)):
             kind()
 
@@ -108,6 +110,45 @@ class _Program:
             lambda v, top: (_ACTIVATIONS[name](v), top),
         )
 
+    def condition(self):
+        limit = float(self.random.randint(0, self.n))
+        left = torch.arange(self.n, device="cuda") < limit
+
+        def kernel(c, v, t):
+            return c.where(c.column_index() < limit, v, v * 0.5)
+
+        self._add(
+            f"condition {limit}",
+            kernel,
+            lambda v, top: (torch.where(left, v, v * 0.5), torch.where(left, top, top * 0.5)),
+        )
+
+    def normalize(self):
+        """Divide every group by its root mean square.  A subtile has at least 16 columns:
+        smaller groups may also use a matrix or another statistic."""
+        if self.group is None:
+            self.group = 16 if self.has_matrix else self.random.choice([32, 64, 128])
+        elif self.group != 16:
+            return
+        group, eps = self.group, 2.0**-10
+        self.has_matrix = True  # the next statistic would use this one
+
+        def kernel(c, v, t):
+            return v * c.rsqrt(c.group_reduce(v * v, group) / float(group) + eps)
+
+        def mean(x):
+            sums = [g.sum(1, keepdim=True).expand_as(g) for g in x.split(group, 1)]
+            return torch.cat(sums, 1) / group
+
+        def fp64(v, top):
+            factor = (mean(v * v) + eps).rsqrt()
+            # The error of v moves the factor by factor^3 mean(|v| error), and the sum of
+            # ``group`` squares has at most ``group`` roundings.
+            moved = v.abs() * factor**3 * mean(v.abs() * top)
+            return v * factor, top * factor + moved + 8 * (v * factor).abs()
+
+        self._add(f"normalize {group}", kernel, fp64)
+
     def swap(self):
         def kernel(c, v, t):
             a, b = c.accum_split(2, v)
@@ -119,6 +160,7 @@ class _Program:
         self._add("swap", kernel, fp64)
 
     def _table(self):
+        self.has_matrix = True
         period = self.random.choice([128, 256, 384, 1152])
         x = _normal((self.m, period), self.random.randrange(1000))
         return period, x, _repeated(x, self.n).double()
@@ -150,9 +192,9 @@ class _Program:
         self._add(f"rotate {period}", kernel, fp64, x)
 
 
-def make_case(seed, m, n, dtype, scale):
+def make_case(seed, m, n, dtype, scale, with_groups=False):
     """The case of one seed.  Every second one ends with a product of the two parts."""
-    program = _Program(seed, m, n)
+    program = _Program(seed, m, n, with_groups)
     is_split = seed % 2 == 1
 
     def body(efc_config, D, alpha, *tensors):

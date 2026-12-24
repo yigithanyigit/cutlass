@@ -700,6 +700,28 @@ def test_efc_refuses_rows_shorter_than_a_tma_copy(gpu, simple):
         efc_cases.compile_gemm(gemm, a, b, efc_cases.Case(epilogue, [d, c], None))
 
 
+@pytest.mark.parametrize("limit", [0, 1, 700, 1056])
+def test_efc_column_index(gpu, simple, tile, limit):
+    """Catches a column counted from the subtile, the tile or another lane's column."""
+
+    def epilogue(efc_config, D, E, limit):
+        n = efc_config.column_index()
+        D.store(efc_config.where(n < limit, n, efc_config.accum() * 0 - 1))
+        E.store(efc_config.accum_split(2, n)[1])
+
+    m, n = 257, 1056
+    a, b = ref.make_operand(simple, m, 128, seed=1), ref.make_operand(simple, n, 128, seed=2)
+    d, e = torch.empty(m, n, device="cuda"), torch.empty(m, n // 2, device="cuda")
+    case = efc_cases.Case(epilogue, [d, e, float(limit)], None)
+    efc_cases.compile_gemm(make_gemm(gpu, simple, epilogue, tile), a, b, case)(a, b, case)
+    column = torch.arange(n, device="cuda").float()
+    assert torch.equal(d, torch.where(column < limit, column, -1).expand(m, n))
+    assert torch.equal(e, column[1::2].expand(m, n // 2))
+    with pytest.raises(ValueError, match="Float32"):
+        gemm = make_gemm(gpu, simple, epilogue, tile, cutlass.BFloat16)
+        efc_cases.compile_gemm(gemm, a, b, case)
+
+
 def test_efc_conditions(gpu, simple):
     """Catches an operator that the analysis does not know: comparisons joined with ``&``
     and ``|``, on values and on parts."""

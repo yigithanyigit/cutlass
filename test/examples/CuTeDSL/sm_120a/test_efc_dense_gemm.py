@@ -94,3 +94,16 @@ def test_efc_refuses_32_bit_operands_and_other_accumulators(gpu):
     gemm.acc_dtype = cutlass.Float16
     with pytest.raises(cutlass.testing.CantImplementError, match="fp32 accumulator"):
         gemm.check_implementable(a, a, d)
+
+
+def test_efc_refuses_groups(gpu, simple):
+    """Catches a fold over registers that hold parts of several rows: this GPU's threads do
+    not hold whole rows of a subtile."""
+
+    def epilogue(efc_config, D):
+        D.store(efc_config.group_reduce(efc_config.accum(), 32))
+
+    a, b = ref.make_operand(simple, 128, 128, seed=1), ref.make_operand(simple, 128, 128, seed=2)
+    case = efc_cases.Case(epilogue, [torch.empty(128, 128, device="cuda")], None)
+    with pytest.raises(ValueError, match="whole rows"):
+        efc_cases.compile_gemm(make_gemm(gpu, simple, epilogue), a, b, case)
