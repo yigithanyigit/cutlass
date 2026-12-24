@@ -75,7 +75,7 @@ GROUPS = [1, 4, 32, 64, 128]
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("group", GROUPS)
+@pytest.mark.parametrize("group", [*GROUPS, 256])
 def test_efc_groups_match_fp64(gpu, simple, tile, group, dtype):
     """Catches a group that starts at the wrong column, a subtile folded twice or not at
     all, and columns past the output that count: the last group is short."""
