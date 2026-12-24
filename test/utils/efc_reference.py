@@ -155,6 +155,14 @@ def make_operand(fmt: str, rows: int, k: int, seed: int, magnitude: float = 1.0)
     raise ValueError(f"unknown input format {fmt!r}")
 
 
+def make_integers(fmt: str, value: torch.Tensor) -> Operand:
+    """Small integers, shape (batch, rows, k), as exact fp8 or mxfp8 operands."""
+    batch, rows, k = value.shape
+    ones = torch.full((rows, -(-k // 32)), 127, dtype=torch.uint8)  # E8M0 for 2^0
+    scales = pack_scales(ones, torch.float8_e8m0fnu).repeat(batch) if fmt == "mxfp8" else None
+    return Operand(value.to(torch.float8_e4m3fn), value, scales)
+
+
 def matmul(a: Operand, b: Operand):
     """``A x B'`` in fp64, and a bound on the error of the kernel's fp32 accumulator.
 
