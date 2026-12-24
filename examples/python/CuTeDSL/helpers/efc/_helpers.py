@@ -471,10 +471,13 @@ class SplitPart:
     itself is meaningless, as it is for every other dummy in this phase.
     """
 
-    __slots__ = ("num_parts",)
+    __slots__ = ("num_parts", "is_late")
 
-    def __init__(self, num_parts: int):
+    def __init__(self, num_parts: int, is_late: bool = False):
         self.num_parts = num_parts
+        # The value needs a tensor that is staged per subtile, or a group
+        # statistic: the first pass over a group does not have it.
+        self.is_late = is_late
 
     def __repr__(self) -> str:
         return f"SplitPart({self.num_parts})"
@@ -492,7 +495,8 @@ class SplitPart:
                 f"Cannot combine values of 1/{self.num_parts} and "
                 f"1/{other.num_parts} of the output's columns in one expression."
             )
-        return SplitPart(self.num_parts)
+        is_late = self.is_late or getattr(other, "is_late", False)
+        return SplitPart(self.num_parts, is_late)
 
 
 def _install_split_part_operators():
@@ -506,7 +510,7 @@ def _install_split_part_operators():
     for name in ("lt", "le", "gt", "ge", "eq", "ne"):
         setattr(SplitPart, f"__{name}__", SplitPart.combined_with)
     for name in ("neg", "pos", "abs"):
-        setattr(SplitPart, f"__{name}__", lambda self: SplitPart(self.num_parts))
+        setattr(SplitPart, f"__{name}__", lambda self: self)
 
 
 _install_split_part_operators()

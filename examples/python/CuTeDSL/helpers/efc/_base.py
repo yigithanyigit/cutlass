@@ -647,6 +647,13 @@ class EFC(typing.Generic[JITT, KernelT]):
         # Set by ``Configuration.accum_split`` during ParameterAnalysis, and
         # None when the epilogue does not split the accumulator.
         self.accum_split_factor = None
+        # Set by ``Configuration.group_reduce``: the size of a group, the operator of
+        # each statistic in call order, and whether one needs a matrix or a statistic.
+        self.group_size = None
+        self.group_ops = []
+        self.is_group_value_late = False
+        # The epilogue uses the output columns of its elements.
+        self.needs_coordinates = False
         self.analyze_epilogue(epilogue_function_configuration)
 
     def analyze_epilogue(self, epilogue_function_configuration):

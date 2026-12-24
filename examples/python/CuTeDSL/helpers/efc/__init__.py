@@ -71,6 +71,7 @@ from ._block_scales import (
     partition_blocks,
     store_scales,
 )
+from ._group import GroupReducer, check_group
 from ._helpers import (
     ACTIVATION_FUNCTIONS,
     NEWLINE_AND_TAB,
@@ -113,6 +114,8 @@ __all__ = [
     "log",
     "mark_mlir",
     "SplitPart",
+    "GroupReducer",
+    "check_group",
     "check_table",
     "rebase",
     "analysis_result_of",

@@ -818,11 +818,9 @@ class _DenseGemmEFCKernelBase(common_efc.EFC.Kernel):
 
         self.foreach_written_tensor(f)
 
-    def store_block_scales(
-        self, epilogue_context, tensor_name, value, scales_name, norm_constant
-    ):
-        """Write the block scales of ``value``, which the epilogue stores to
-        ``tensor_name``, and return ``value`` divided by them."""
+    def subtile_coordinates(self, epilogue_context):
+        """The output coordinates of the elements of a thread, in the order in which
+        the epilogue has its values."""
         coordinates = self.tTR_cC_direct_partitioned[
             (None, None, None, None, None, *epilogue_context.mma_tile_coord_mnl)
         ]
@@ -830,6 +828,13 @@ class _DenseGemmEFCKernelBase(common_efc.EFC.Kernel):
             coordinates, 3, cutlass.cute.rank(coordinates)
         )[(None, None, None, epilogue_context.subtile_idx)]
         coordinates = self.retile_t2r_fragment(coordinates)
+        return cutlass.cute.group_modes(coordinates, 0, cutlass.cute.rank(coordinates))
+
+    def store_block_scales(
+        self, epilogue_context, tensor_name, value, scales_name, norm_constant
+    ):
+        """Write the block scales of ``value``, which the epilogue stores to
+        ``tensor_name``, and return ``value`` divided by them."""
         # This subtile's output stage is free until the codes are stored to it.
         stage = self.smem_written[tensor_name][(None, None, epilogue_context.d_buffer)]
         scratch = cutlass.cute.make_tensor(
@@ -844,7 +849,7 @@ class _DenseGemmEFCKernelBase(common_efc.EFC.Kernel):
             norm_constant,
             self.efc.jit.tensor_dtype[tensor_name],
             self.block_partitions[tensor_name],
-            cutlass.cute.group_modes(coordinates, 0, cutlass.cute.rank(coordinates)),
+            self.subtile_coordinates(epilogue_context),
             self.output_shape_mnl,
             self.epi_tidx,
             32 * len(self.operation.epilogue_warp_id),

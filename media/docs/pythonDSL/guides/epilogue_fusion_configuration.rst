@@ -305,6 +305,37 @@ multiple of the columns that the kernel loads at a time, between 16 and 128
 depending on the tile and on the types of the tensors; an MMA tile with 128 rows on two CTAs
 needs a multiple of the tile's N. A call with another period raises an error.
 
+Statistics of Groups of Columns
+-------------------------------
+
+``group_reduce(value, group)`` gives every element the sum of ``value`` over its
+group: ``group`` adjacent columns of one row, the first group starting at column 0.
+``op=efc_config.MAX`` and ``MIN`` are the other operators. Columns that the output does
+not have do not count, so a last, shorter group has fewer terms. This scales every
+group of 128 columns to a mean square of one:
+
+.. code-block:: python
+
+   def normalize(efc_config, D, eps):
+       x = efc_config.accum()
+       mean = efc_config.group_reduce(x * x, 128) / 128.0
+       D.store(x * efc_config.rsqrt(mean + eps))
+
+A group must divide the N of the MMA tile, and it either fits the columns that the
+kernel computes at a time or is a multiple of them. In the second case the kernel
+runs the epilogue up to the statistic twice, and the reduced value must not depend
+on another statistic or on a tensor loaded through ``TMA`` or ``ASYNC_GMEM_LOAD``,
+the default for matrices. Every CTA needs 128 rows of the MMA tile, and
+the outputs contiguous rows. Statistics run on Blackwell data center GPUs only.
+
+``column_index()`` is the output column of each element, for a condition or a
+schedule along N. It needs ``epi_dtype=cutlass.Float32``:
+
+.. code-block:: python
+
+   is_left = efc_config.column_index() < limit
+   D.store(efc_config.where(is_left, y, x))
+
 Per-Tensor Data Transport
 -------------------------
 
@@ -371,6 +402,8 @@ Constraints
 - ``accum_split(n)`` needs an output N that is a multiple of ``n``, and splits a
   value once. Where several lanes hold one part (an MMA tiler M of 64 per CTA),
   that part cannot be reduced.
+- ``group_reduce`` takes one group size per epilogue, and needs an MMA tile with 128
+  rows per CTA and contiguous output rows.
 - A tensor loaded with ``repeat=True`` uses the default transport and is not
   accessed in another way in the same epilogue.
 - A block-scaled output uses TMA and is not remapped or written from
@@ -405,6 +438,9 @@ each with a CPU reference check:
   read-modify-written in place.
 - `scalar_reduction_dense_gemm.py <https://github.com/NVIDIA/cutlass/tree/main/examples/python/CuTeDSL/cute/blackwell/efc/scalar_reduction_dense_gemm.py>`__:
   a sum of squares folded across all tiles with ``reduce``.
+- `normalize_rotate_dense_gemm.py <https://github.com/NVIDIA/cutlass/tree/main/examples/python/CuTeDSL/cute/blackwell/efc/normalize_rotate_dense_gemm.py>`__:
+  an FP8 GEMM whose epilogue normalizes each attention head and applies the rotary
+  embedding, from general blocks.
 - `nvfp4_dense_gemm.py <https://github.com/NVIDIA/cutlass/tree/main/examples/python/CuTeDSL/cute/blackwell/efc/nvfp4_dense_gemm.py>`__:
   two NVFP4 GEMMs in a row on B200, B300 or Blackwell RTX, the first one with an
   NVFP4 output.

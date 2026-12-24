@@ -1089,7 +1089,8 @@ class _DenseGemmEFCKernel(_DenseGemmEFCKernelBase):
         # to the direct partitions above, to predicate the direct GMEM
         # accesses and the reductions of partial tiles.
         self.tTR_cC_direct_partitioned = None
-        if any(
+        has_coordinates = self.efc.needs_coordinates or self.efc.group_size is not None
+        has_coordinates |= any(
             attributes.is_tensor
             and (
                 attributes.is_direct
@@ -1097,7 +1098,8 @@ class _DenseGemmEFCKernel(_DenseGemmEFCKernelBase):
                 or attributes.scales_of is not None
             )
             for attributes in self.efc.parameter_attributes.values()
-        ):
+        )
+        if has_coordinates:
             cC_epi = cute.flat_divide(self.tCcC, epi_tile)
             # (T2R, T2R_M, T2R_N, EPI_M, EPI_N, RestM, RestN, RestL)
             self.tTR_cC_direct_partitioned = tiled_copy_t2r.get_slice(
@@ -1255,6 +1257,23 @@ class _DenseGemmEFCKernel(_DenseGemmEFCKernelBase):
                 tiled_copy_t2r,
                 epi_tile,
             )
+
+        # The subtiles that hold one group of ``group_reduce``.
+        self.group_subtiles = 1
+        if cutlass.const_expr(self.efc.group_size is not None):
+            self.group_subtiles = common_efc.check_group(
+                self.efc.group_size,
+                self.operation.mma_tiler[1],
+                cute.size(epi_tile[1]),
+                self.operation.cta_tile_shape_mnk[0] // cute.size(epi_tile[0]),
+                self.retile_t2r_fragment(tTR_cAcc),
+            )
+            if self.group_subtiles > 1 and self.efc.is_group_value_late:
+                raise ValueError(
+                    f"group_reduce() over {self.efc.group_size} columns, more than a "
+                    f"subtile, cannot use another statistic, or a tensor that is "
+                    f"loaded per subtile through shared memory."
+                )
 
     def partition_block_scales(self, tiled_copy_t2r, epi_tile):
         """Find who holds the blocks of every output with block scales."""
@@ -2422,46 +2441,17 @@ class DenseGemmEFC:
         """Wait until the accumulator registers of this subtile hold their values."""
         cute.arch.fence_view_async_tmem_load()
 
-    @cute.jit
-    def _epilogue_subtile(
+    def _epilogue_context(
         self,
-        warp_idx,
         subtile_idx,
         mma_tile_coord_mnl,
         tTR_rAcc,
         d_buffer,
-        c_pipeline,
-        c_pipeline_consumer_state,
-        d_pipeline,
         epilogue_sync_barrier,
+        statistics=None,
+        is_first_pass=False,
     ):
-        """Run the epilogue on one subtile, whose accumulator is in ``tTR_rAcc``:
-        load the supplemental tensors, compute, store."""
-        # Wait for the staged supplemental loads (TMA and/or
-        # cp.async) on the single load pipeline.
-        if cutlass.const_expr(self.efc.kernel.smem_read):
-            c_pipeline.consumer_wait(c_pipeline_consumer_state)
-            mark_mlir("cpasync cons: waited")
-
-        # Load supplemental tensors from shared memory to register.
-        self.efc.kernel.load_tensors_from_smem_to_register(
-            c_pipeline_consumer_state.index
-        )
-
-        cute.arch.fence_proxy(
-            "async.shared",
-            space="cta",
-        )
-        if cutlass.const_expr(self.efc.kernel.smem_read):
-            # One lane releases the stage for the whole warp, so
-            # it waits for every lane's loads.
-            cute.arch.sync_warp()
-            c_pipeline.consumer_release(c_pipeline_consumer_state)
-            mark_mlir("cpasync cons: released")
-
-        #
-        # Perform epilogue op on accumulator.
-        #
+        """What the epilogue's body needs for one pass over one subtile."""
         retile_t2r_fragment = self.efc.kernel.retile_t2r_fragment
         log(f"retile_t2r_fragment = {retile_t2r_fragment!s}")
         # Use a SimpleNamespace to pass easily some local content as
@@ -2514,6 +2504,98 @@ class DenseGemmEFC:
         # ``epilogue_context.load[name]``.
         self.efc.kernel.load_direct_read_tensors_per_subtile(
             mma_tile_coord_mnl, subtile_idx
+        )
+        kernel = self.efc.kernel
+        epilogue_context.is_first_pass = is_first_pass
+        if cutlass.const_expr(self.efc.group_size is not None):
+            epilogue_context.group_reduce = common_efc.GroupReducer(
+                self.efc.group_size,
+                statistics,
+                is_first_pass,
+                kernel.subtile_coordinates(epilogue_context)[0][1],
+                kernel.output_shape_mnl[1],
+            )
+        return epilogue_context
+
+    @cute.jit
+    def _reduce_group(
+        self,
+        first_subtile_idx,
+        mma_tile_coord_mnl,
+        tiled_copy_t2r,
+        tTR_tAcc,
+        tTR_rAcc,
+        epilogue_sync_barrier,
+        statistics,
+    ):
+        """The first pass over a group that several subtiles hold: run the epilogue on
+        each of them for the group's ``statistics`` only."""
+        common_efc.GroupReducer.reset(statistics, self.efc.group_ops)
+        # Backwards, so that the registers hold the first subtile at the end.
+        for i in cutlass.range(self.efc.kernel.group_subtiles - 1, -1, -1):
+            subtile_idx = first_subtile_idx + i
+            cute.copy(
+                tiled_copy_t2r, tTR_tAcc[(None, None, None, subtile_idx)], tTR_rAcc
+            )
+            epilogue_context = self._epilogue_context(
+                subtile_idx,
+                mma_tile_coord_mnl,
+                tTR_rAcc,
+                0,
+                epilogue_sync_barrier,
+                statistics,
+                is_first_pass=True,
+            )
+            self.efc.kernel.epilogue_computation(epilogue_context)
+
+    @cute.jit
+    def _epilogue_subtile(
+        self,
+        warp_idx,
+        subtile_idx,
+        mma_tile_coord_mnl,
+        tTR_rAcc,
+        d_buffer,
+        c_pipeline,
+        c_pipeline_consumer_state,
+        d_pipeline,
+        epilogue_sync_barrier,
+        statistics=None,
+    ):
+        """Run the epilogue on one subtile, whose accumulator is in ``tTR_rAcc``:
+        load the supplemental tensors, compute, store."""
+        # Wait for the staged supplemental loads (TMA and/or
+        # cp.async) on the single load pipeline.
+        if cutlass.const_expr(self.efc.kernel.smem_read):
+            c_pipeline.consumer_wait(c_pipeline_consumer_state)
+            mark_mlir("cpasync cons: waited")
+
+        # Load supplemental tensors from shared memory to register.
+        self.efc.kernel.load_tensors_from_smem_to_register(
+            c_pipeline_consumer_state.index
+        )
+
+        cute.arch.fence_proxy(
+            "async.shared",
+            space="cta",
+        )
+        if cutlass.const_expr(self.efc.kernel.smem_read):
+            # One lane releases the stage for the whole warp, so
+            # it waits for every lane's loads.
+            cute.arch.sync_warp()
+            c_pipeline.consumer_release(c_pipeline_consumer_state)
+            mark_mlir("cpasync cons: released")
+
+        #
+        # Perform epilogue op on accumulator.
+        #
+        epilogue_context = self._epilogue_context(
+            subtile_idx,
+            mma_tile_coord_mnl,
+            tTR_rAcc,
+            d_buffer,
+            epilogue_sync_barrier,
+            statistics,
         )
 
         # Execute the EFC epilogue.
@@ -3409,12 +3491,29 @@ class DenseGemmEFC:
                 # accumulate into them and ``reduce_smem_flush`` drains
                 # them once after the loop.
                 self.efc.kernel.reduce_smem_init(epilogue_sync_barrier)
+                group_subtiles = self.efc.kernel.group_subtiles
+                statistics = None
+                if cutlass.const_expr(group_subtiles > 1):
+                    statistics = cute.make_rmem_tensor(
+                        (len(self.efc.group_ops),), cutlass.Float32
+                    )
                 for subtile_idx in cutlass.range(subtile_cnt):
-                    #
-                    # Load accumulator from tensor memory buffer to register
-                    #
                     tTR_tAcc_mn = tTR_tAcc[(None, None, None, subtile_idx)]
-                    cute.copy(tiled_copy_t2r, tTR_tAcc_mn, tTR_rAcc)
+                    if cutlass.const_expr(group_subtiles == 1):
+                        cute.copy(tiled_copy_t2r, tTR_tAcc_mn, tTR_rAcc)
+                    # The subtiles of a tile follow each other along N.
+                    elif subtile_idx % group_subtiles == 0:
+                        self._reduce_group(
+                            subtile_idx,
+                            mma_tile_coord_mnl,
+                            tiled_copy_t2r,
+                            tTR_tAcc,
+                            tTR_rAcc,
+                            epilogue_sync_barrier,
+                            statistics,
+                        )
+                    else:
+                        cute.copy(tiled_copy_t2r, tTR_tAcc_mn, tTR_rAcc)
                     log(f"cute.copy tiled_copy_t2r = {tiled_copy_t2r!s}")
                     log(f"cute.copy tTR_tAcc_mn = {tTR_tAcc_mn!s}")
                     log(f"cute.copy tTR_rAcc = {tTR_rAcc!s}")
@@ -3429,6 +3528,7 @@ class DenseGemmEFC:
                         c_pipeline_consumer_state,
                         d_pipeline,
                         epilogue_sync_barrier,
+                        statistics,
                     )
                     c_pipeline_consumer_state.advance()
 

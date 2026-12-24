@@ -1023,7 +1023,11 @@ class Tensor:
                 # A narrowed tensor cannot be read back; see
                 # ``_ensure_split_not_read``.
                 _ensure_split_not_read(self.attributes, self.name)
-                return SplitPart(1)
+                is_staged = (
+                    self.attributes.is_staged
+                    and not self.attributes.degenerate_to_scalar
+                )
+                return SplitPart(1, is_late=is_staged)
 
             case Phase.ThreadOperation:
                 # All paths populate ``epilogue_context.load[name]``:
@@ -1105,6 +1109,8 @@ class Tensor:
                     self._record_scales(scales)
 
             case Phase.ThreadOperation:
+                if self.configuration.epilogue_context.is_first_pass:
+                    return
                 # Both paths surface a register fragment via
                 # ``epilogue_context.store[name]``: TMA via
                 # ``store_setup``'s ``tRS_rD``, direct via
@@ -1311,6 +1317,8 @@ class Tensor:
                 _ensure_no_reduce_read_conflict(self.attributes, self.name)
 
             case Phase.ThreadOperation:
+                if self.configuration.epilogue_context.is_first_pass:
+                    return
                 # Both reduction emitters live at module scope and are
                 # ``@cute.jit`` so the DSL preprocesses their dynamic
                 # ``if`` / ``range_constexpr`` bodies; this ``match``

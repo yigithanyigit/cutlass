@@ -297,7 +297,8 @@ class Configuration:
                 self.efc.accum_split_factor = num_parts
                 # Marked dummies, so a store of any expression built from
                 # them records that its tensor tiles narrower along N.
-                return tuple(SplitPart(num_parts) for _ in range(num_parts))
+                part = SplitPart(num_parts, is_late=getattr(value, "is_late", False))
+                return (part,) * num_parts
 
             case Phase.ThreadOperation:
                 fragment = self.epilogue_context.acc_frag
@@ -353,9 +354,10 @@ class Configuration:
             )
         match self.phase:
             case Phase.ParameterAnalysis:
-                if split_factor_of(analysis_result_of(*parts)) is None:
+                part = analysis_result_of(*parts)
+                if split_factor_of(part) is None:
                     raise ValueError("accum_join() needs accum_split parts.")
-                return SplitPart(1)
+                return SplitPart(1, part.is_late)
 
             case Phase.ThreadOperation:
                 return self._accum_join_fragment(parts)
@@ -405,6 +407,105 @@ class Configuration:
             for p in range(num_parts):
                 interleaved[p, None].store(values[p])
         return joined.load()
+
+    def group_reduce(self, value, group: int, op=cutlass.cute.ReductionOp.ADD):
+        """Reduce ``value`` over groups of ``group`` adjacent columns of each row.
+
+        Element ``n`` of the result is the reduction over the columns
+        ``n // group * group`` to ``n // group * group + group - 1`` that the
+        output has.  So this scales every group to a mean square of one::
+
+            x = efc_config.accum()
+            mean = efc_config.group_reduce(x * x, 128) / 128
+            D.store(x * efc_config.rsqrt(mean + eps))
+
+        The fold runs in ``Float32``.  A group that is larger than a subtile
+        takes a second pass over the accumulator, and the epilogue up to the
+        statistic runs twice.
+
+        :param value: A value of full width.  For a group larger than a
+            subtile it must not depend on a tensor that passes through shared
+            memory per subtile (every matrix by default) or on another statistic.
+        :param group: The size of a group; it must divide the MMA tile's N, and
+            it is the same for all statistics of an epilogue.
+        :param op: ``ADD``, ``MAX`` or ``MIN``.
+        :return: The reductions, in the shape and type of ``value``.
+        """
+        match self.phase:
+            case Phase.ParameterAnalysis:
+                if not isinstance(value, SplitPart) or value.num_parts != 1:
+                    raise ValueError("group_reduce() needs a value of full width.")
+                if op not in (self.ADD, self.MAX, self.MIN):
+                    raise ValueError(f"group_reduce() cannot reduce with {op!r}.")
+                if not isinstance(group, int) or group < 1:
+                    raise ValueError(f"A group has at least 1 column, got {group!r}.")
+                if self.efc.group_size not in (None, group):
+                    raise ValueError(
+                        f"An epilogue may use one group size; got "
+                        f"{self.efc.group_size} and {group}."
+                    )
+                self.efc.group_size = group
+                self.efc.group_ops.append(op)
+                self.efc.is_group_value_late |= value.is_late
+                return SplitPart(1, is_late=True)
+
+            case Phase.ThreadOperation:
+                return self.epilogue_context.group_reduce(value, op)
+
+            case Phase.PyTorchEvaluation:
+                import torch
+
+                n = value.shape[1]
+                of_column = torch.arange(n, device=value.device) // group
+                name = {self.ADD: "sum", self.MAX: "amax", self.MIN: "amin"}[op]
+                x = value.float()
+                groups = torch.zeros_like(x[:, : of_column[-1] + 1])
+                groups.index_reduce_(1, of_column, x, name, include_self=False)
+                return groups[:, of_column].to(value.dtype)
+
+            case _:
+                raise NotImplementedError(
+                    f"group_reduce() not implemented for phase {self.phase}"
+                )
+
+    def column_index(self):
+        """The output column of every element, for a condition or a schedule along N::
+
+            is_left = efc_config.column_index() < limit
+            D.store(efc_config.where(is_left, a, b))
+
+        :raises ValueError: If the epilogue does not compute in ``Float32``, the type
+            of the result: narrower types cannot hold every column.
+        """
+        match self.phase:
+            case Phase.ParameterAnalysis:
+                if self.efc.operation.epi_dtype is not cutlass.Float32:
+                    raise ValueError("column_index() needs an epilogue in Float32.")
+                self.efc.needs_coordinates = True
+                return SplitPart(1)
+
+            case Phase.ThreadOperation:
+                coordinates = self.efc.kernel.subtile_coordinates(self.epilogue_context)
+                columns = cutlass.cute.make_rmem_tensor(
+                    self.epilogue_context.acc_frag.shape, cutlass.Float32
+                )
+                flat = cutlass.cute.group_modes(columns, 0, cutlass.cute.rank(columns))
+                for i in range(cutlass.cute.size(flat)):
+                    flat[i] = cutlass.Float32(coordinates[i][1])
+                return columns.load()
+
+            case Phase.PyTorchEvaluation:
+                import torch
+
+                n = torch.arange(
+                    self.accum_value.shape[1], device=self.accum_value.device
+                )
+                return n[None, :, None].float().expand_as(self.accum_value)
+
+            case _:
+                raise NotImplementedError(
+                    f"column_index() not implemented for phase {self.phase}"
+                )
 
     def _accum_split_fragment(self, num_parts: int, fragment) -> tuple:
         """Take ``num_parts`` strided views of a register fragment with the
