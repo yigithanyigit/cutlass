@@ -31,7 +31,11 @@ with everything up to the attention in its epilogue: the operands' scales, the r
 square normalization of each head of the queries and keys, and their rotary embedding.
 
 The epilogue uses general blocks only: a statistic over groups of columns, a table that
-repeats along N, a split and join of column pairs, and a condition on the column.
+repeats along N, a split and join of column pairs, and a function per range of columns.
+
+The rotation table is Float16: the same bytes and speed as BF16, with an error of the output
+close to that of a Float32 table. Its values lie between -1 and 1, where Float16 has three more
+bits than BF16 and enough range.
 
 .. code-block:: bash
 
@@ -54,20 +58,23 @@ sys.path.insert(
 from helpers.efc.dense_gemm.sm100 import DenseGemmEFC
 
 
-def make_epilogue(head):
-    def epilogue(efc_config, D, row_scale, col_scale, weight, rotation, eps, limit):
+def make_epilogue(head, limit):
+    def epilogue(efc_config, D, row_scale, col_scale, weight, rotation, eps):
         x = efc_config.accum() * row_scale.remap_modes[0, :, :].load()
         x = x * col_scale.remap_modes[:, 0, :].load()
-        # Every head of every row gets a mean square of one, then its learned weight.
-        mean = efc_config.group_reduce(x * x, head) / float(head)
-        y = x * efc_config.rsqrt(mean + eps)
-        y = y * weight.remap_modes[:, 0, :].load(repeat=True)
-        # The pairs (2 i, 2 i + 1) turn by an angle per row and position in the head.
-        a, b = efc_config.accum_split(2, y)
-        cos, sin = efc_config.accum_split(2, rotation.load(repeat=True))
-        y = efc_config.accum_join(a * cos - b * sin, a * sin + b * cos)
-        # The values, the last third of the columns, are only scaled.
-        D.store(efc_config.where(efc_config.column_index() < limit, y, x))
+
+        def queries_and_keys():
+            # Every head of every row gets a mean square of one, then its learned weight.
+            mean = efc_config.group_reduce(x * x, head) / float(head)
+            y = x * efc_config.rsqrt(mean + eps)
+            y = y * weight.remap_modes[:, 0, :].load(repeat=True)
+            # The pairs (2 i, 2 i + 1) turn by an angle per row and position in the head.
+            a, b = efc_config.accum_split(2, y)
+            cos, sin = efc_config.accum_split(2, rotation.load(repeat=True))
+            return efc_config.accum_join(a * cos - b * sin, a * sin + b * cos)
+
+        # The values, from column ``limit`` on, are only scaled.
+        D.store(efc_config.piecewise((limit,), queries_and_keys, lambda: x))
 
     return epilogue
 
@@ -98,9 +105,12 @@ def reference(product, head, weight, cos, sin, eps, limit):
 
 
 def main(m, n, k, head):
-    if n % (3 * head) != 0:
-        raise ValueError(f"N must be a multiple of three heads of {head} columns.")
-    limit, eps = n // 3 * 2, 1e-6
+    limit, eps, tile = n // 3 * 2, 1e-6, (256, 128)
+    if n % (3 * head) != 0 or limit % tile[1] != 0:
+        raise ValueError(
+            f"N must be a multiple of three heads of {head} columns, and two thirds of N a "
+            f"multiple of {tile[1]}."
+        )
     torch.manual_seed(0)
     a, row_scale = quantize(torch.randn(m, k, device="cuda"))
     b, col_scale = quantize(torch.randn(n, k, device="cuda") / k**0.5)
@@ -114,9 +124,9 @@ def main(m, n, k, head):
         acc_dtype=cutlass.Float32,
         epi_dtype=cutlass.Float32,
         use_2cta_instrs=True,
-        mma_tiler_mn=(256, 256),
+        mma_tiler_mn=tile,
         cluster_shape_mn=(2, 1),
-        epilogue_function_configuration=make_epilogue(head),
+        epilogue_function_configuration=make_epilogue(head, limit),
     )
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
     max_active_clusters = cutlass.utils.HardwareInfo().get_max_active_clusters(2)
@@ -125,9 +135,8 @@ def main(m, n, k, head):
         vector(row_scale.flatten()),
         vector(col_scale.flatten()),
         vector(weight),
-        matrix(torch.stack((cos, sin), 2).flatten(1)),  # cos and sin in turn
+        matrix(torch.stack((cos, sin), 2).flatten(1).half()),  # cos and sin in turn
         eps,
-        float(limit),
     ]
     operands = matrix(a), matrix(b)
     kernel = gemm.compile(*operands, max_active_clusters, stream, *arguments)
