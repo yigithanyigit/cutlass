@@ -41,6 +41,7 @@ import torch
 
 import cutlass
 import efc_cases
+import efc_random
 import efc_reference as ref
 from cutlass.cute.runtime import from_dlpack
 from helpers.efc import ACTIVATION_FUNCTIONS, Transport
@@ -82,11 +83,11 @@ def gpu(request):
     return request.module
 
 
-def make_gemm(gpu, fmt, epilogue, tile=None):
+def make_gemm(gpu, fmt, epilogue, tile=None, epi_dtype=cutlass.Float32):
     tile_mn, use_2cta, cluster = tile or gpu.BASE_TILE
     return gpu.OPERATIONS[fmt](
         acc_dtype=cutlass.Float32,
-        epi_dtype=cutlass.Float32,
+        epi_dtype=epi_dtype,
         use_2cta_instrs=use_2cta,
         mma_tiler_mn=tile_mn,
         cluster_shape_mn=cluster,
@@ -448,7 +449,7 @@ def _with(index, change):
     "of, message",
     [
         (_with(0, lambda d: torch.zeros(128, 128, device="cuda")), "must be fp4"),
-        (_with(0, lambda d: d[:64]), "shape of the output"),
+        (_with(0, lambda d: d[:64]), "needs the extent"),
         (_with(1, lambda s: s[:-512]), "must hold 1024 scales"),
         (_with(1, lambda s: s.view(torch.float8_e8m0fnu)), "of type"),
         (_with(1, lambda s: s.repeat(2)[1:1025]), "multiple of 16 bytes"),
@@ -583,6 +584,209 @@ def test_efc_refuses_empty_operands(gpu, fmt, which):
         b = cut(b, 0, 128)
     with pytest.raises(ValueError, match="must not be empty"):
         run(a, b, case)
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_efc_join_keeps_the_column_order(gpu, simple, tile, dtype):
+    """Catches a join that puts a column anywhere but next to its neighbour: every column
+    has its own value, the pairs change places, and a second output keeps the order."""
+
+    def epilogue(efc_config, swapped, same, number):
+        value = efc_config.accum() * 0 + number.remap_modes[:, 0, :].load()
+        a, b = efc_config.accum_split(2, value)
+        swapped.store(efc_config.accum_join(b, a))
+        same.store(efc_config.accum_join(a, b))
+
+    m, n, k = 257, 1056, 128
+    a, b = ref.make_operand(simple, m, k, seed=1), ref.make_operand(simple, n, k, seed=2)
+    number = torch.arange(n, device="cuda").float() % 256  # BF16 holds these
+    swapped, same = (torch.empty(m, n, dtype=dtype, device="cuda") for _ in range(2))
+    case = efc_cases.Case(epilogue, [swapped, same, number], None)
+    efc_cases.compile_gemm(make_gemm(gpu, simple, epilogue, tile), a, b, case)(a, b, case)
+    assert torch.equal(same.float(), number.expand(m, n))
+    assert torch.equal(swapped.float(), number.view(-1, 2).flip(1).view(-1).expand(m, n))
+
+
+@pytest.mark.parametrize(
+    "join, message",
+    [
+        (lambda c, a, b: c.accum_join(a, b, a), "one value for each part"),
+        (lambda c, a, b: c.accum_join(1.0, 2.0), "needs accum_split parts"),
+        (lambda c, a, b: c.accum_join(a, c.accum()), "1/2 and 1/1"),
+        (lambda c, a, b: c.accum_join(c.accum_join(a, b), b), "1/1 and 1/2"),
+        (lambda c, a, b: a * c.accum(), "1/2 and 1/1"),
+        (lambda c, a, b: c.where((b > 0) & (a == c.accum()), a, b), "1/2 and 1/1"),
+        (lambda c, a, b: c.accum_split(2, 3.0)[0], "cannot split a scalar"),
+        (lambda c, a, b: c.accum_split(2, a)[0], "cannot split a part again"),
+    ],
+)
+def test_efc_refuses_mixed_widths(gpu, simple, join, message):
+    """Catches a part next to another column's value.  Where each lane holds one part, both
+    have the same number of elements and only this check tells them apart."""
+
+    def epilogue(efc_config, D):
+        D.store(join(efc_config, *efc_config.accum_split(2)))
+
+    a, b = ref.make_operand(simple, 128, 128, seed=1), ref.make_operand(simple, 128, 128, seed=2)
+    case = efc_cases.Case(epilogue, [torch.empty(128, 128, device="cuda")], None)
+    with pytest.raises(ValueError, match=message):
+        efc_cases.compile_gemm(make_gemm(gpu, simple, epilogue), a, b, case)
+
+
+@pytest.mark.parametrize("seed", range(60))
+def test_efc_random_epilogues(gpu, simple, seed):
+    """Catches blocks that are right alone and wrong together."""
+    tiles = [gpu.BASE_TILE, *gpu.TILES]
+    dtype = DTYPES[seed % 3]
+    case = lambda m, n, scale, _: efc_random.make_case(seed, m, n, dtype, scale)  # noqa: E731
+    run_and_check(gpu, simple, case, (515, 1312, 128), tiles[seed % len(tiles)])
+
+
+def test_efc_repeats_any_legal_period(gpu, simple, tile):
+    """Catches a table read past its end or from another period: one kernel takes a period
+    below, at and above the MMA tile, and refuses one that a subtile would cross."""
+    mnk, run = (257, 1056, 128), None
+    for period in (384, 2, 7, 1056, 2000):
+        case = make_case("scale_per_position", torch.float32, period=period)
+        run = run_and_check(gpu, simple, case, mnk, tile, run)
+    run, periods = None, []
+    for period in (1536, 768, 384, 256, 192, 128, 96, 64, 32, 16, 100):
+        case = make_case("rotation", torch.float32, period=period)
+        try:
+            run = run_and_check(gpu, simple, case, mnk, tile, run)
+            periods.append(period)
+        except ValueError as error:
+            assert "must be a multiple" in str(error)
+    assert {1536, 768, 384, 256, 128} <= set(periods) and 100 not in periods
+
+
+@pytest.mark.parametrize(
+    "use, message",
+    [
+        (lambda t, d: t.load(repeat=True) + t.load(), "with and without repeat"),
+        (lambda t, d: t.load(repeat=True) + t.remap_modes[0, 1, :].load(), "every access"),
+        (lambda t, d: t.store(t.load(repeat=True)), "every access"),
+        (lambda t, d: t.remap_modes[0, :, :].load(repeat=True), "along N"),
+        (lambda t, d: t.load(repeat=True, via=Transport.SYNC_GMEM_LOAD), "default"),
+    ],
+)
+def test_efc_refuses_wrong_repeats(gpu, simple, use, message):
+    """Catches a table that is read in full width, where it does not exist."""
+
+    def epilogue(efc_config, D, table):
+        value = use(table, D)
+        D.store(efc_config.accum() if value is None else value)
+
+    d, table = (torch.empty(128, n, device="cuda") for n in (256, 128))
+    a, b = ref.make_operand(simple, 128, 128, seed=1), ref.make_operand(simple, 256, 128, seed=2)
+    with pytest.raises(ValueError, match=message):
+        case = efc_cases.Case(epilogue, [d, table], None)
+        efc_cases.compile_gemm(make_gemm(gpu, simple, epilogue), a, b, case)
+
+
+def test_efc_refuses_rows_shorter_than_a_tma_copy(gpu, simple):
+    """Catches a failure without a message: a quarter of a subtile's fp8 columns is less
+    than the 16 bytes that a copy takes at least."""
+
+    def epilogue(efc_config, D, C):
+        a, b, c, d = efc_config.accum_split(4, efc_config.accum() + C.load())
+        D.store(a * b + c * d)
+
+    a, b = ref.make_operand(simple, 128, 128, seed=1), ref.make_operand(simple, 128, 128, seed=2)
+    d = torch.empty(128, 32, dtype=torch.float8_e4m3fn, device="cuda")
+    c = torch.zeros(128, 128, device="cuda")
+    gemm = make_gemm(gpu, simple, epilogue)
+    with pytest.raises(ValueError, match="16 bytes"):
+        efc_cases.compile_gemm(gemm, a, b, efc_cases.Case(epilogue, [d, c], None))
+
+
+def test_efc_conditions(gpu, simple):
+    """Catches an operator that the analysis does not know: comparisons joined with ``&``
+    and ``|``, on values and on parts."""
+
+    def epilogue(efc_config, D):
+        x = efc_config.accum()
+        x = efc_config.where((x > 1) & (x <= 3.0) | (x == -2), x, efc_config.full_like(x, 0))
+        a, b = efc_config.accum_split(2, x)
+        D.store(efc_config.accum_join(efc_config.where(a >= b, a, b), a))
+
+    generator = torch.Generator().manual_seed(1)
+    a, b = (torch.randint(-1, 2, (1, n, 32), generator=generator).double() for n in (132, 256))
+    x = (a @ b.mT)[0]
+    x = torch.where((x > 1) & (x <= 3) | (x == -2), x, 0)
+    expected = torch.stack((torch.maximum(x[:, 0::2], x[:, 1::2]), x[:, 0::2]), 2).flatten(1)
+    d = torch.empty(132, 256, device="cuda")
+    operands = [ref.make_exact(simple, x) for x in (a, b)]
+    case = efc_cases.Case(epilogue, [d], None)
+    efc_cases.compile_gemm(make_gemm(gpu, simple, epilogue), *operands, case)(*operands, case)
+    assert torch.equal(d.cpu().double(), expected)
+
+
+@pytest.mark.parametrize("major", ["m", "n"])
+@pytest.mark.parametrize("epi_dtype", [cutlass.Float32, cutlass.BFloat16])
+def test_efc_batches_of_tables(gpu, simple, tile, major, epi_dtype):
+    """Catches a table read from another batch, with its axes swapped, or in the wrong type,
+    and an epilogue in BF16 that joins parts."""
+
+    def epilogue(efc_config, D, table, sign):
+        value = efc_config.accum() * sign.remap_modes[:, 0, 1].load(repeat=True)
+        a, b = efc_config.accum_split(2, value)
+        cos, sin = efc_config.accum_split(2, table.load(repeat=True))
+        D.store(efc_config.accum_join(a * cos - b * sin, a * sin + b * cos))
+
+    batch, m, n, k, period = 3, 520, 1440, 32, 768
+    generator = torch.Generator().manual_seed(1)
+    a, b = (torch.randint(-1, 2, (batch, x, k), generator=generator).double() for x in (m, n))
+    turns = torch.randint(0, 4, (batch, m, period // 2), generator=generator)  # right angles
+    cos, sin = (torch.tensor(x).double()[turns] for x in ([1, 0, -1, 0], [0, 1, 0, -1]))
+    sign = torch.randint(0, 2, (100, batch), generator=generator).double() * 2 - 1
+    value = (a @ b.mT) * sign[torch.arange(n) % 100].mT[:, None]
+    x, y = value[..., 0::2], value[..., 1::2]
+    cos_n, sin_n = (t[..., torch.arange(n // 2) % (period // 2)] for t in (cos, sin))
+    expected = torch.stack((x * cos_n - y * sin_n, x * sin_n + y * cos_n), 3).flatten(2)
+
+    table = torch.stack((cos, sin), 3).flatten(2).bfloat16().cuda()
+    if major == "m":
+        table = table.mT.contiguous().mT
+    signs = from_dlpack(sign.float().cuda(), assumed_align=4).mark_layout_dynamic()
+    d = torch.empty(batch, m, n, dtype=torch.bfloat16, device="cuda")
+    operands = [ref.make_exact(simple, x) for x in (a, b)]
+    case = efc_cases.Case(epilogue, [d, table, signs], None)
+    gemm = make_gemm(gpu, simple, epilogue, tile, epi_dtype)
+    efc_cases.compile_gemm(gemm, *operands, case)(*operands, case)
+    assert torch.equal(d.cpu().double(), expected)
+
+
+def test_efc_refuses_wrong_shapes(gpu, simple):
+    """Catches a tensor read or written past its end, or an output that is only half done."""
+
+    def epilogue(efc_config, D, half, C, row, total, bias):
+        value = efc_config.accum() + C.load() + bias.remap_modes[:, :, :].load()
+        a, b = efc_config.accum_split(2, value)
+        half.store(a)
+        D.store(efc_config.accum_join(b, a) * row.remap_modes[0, :, :].load())
+        total.remap_modes[:, 0, :].reduce(efc_config.accum(), op=efc_config.ADD)
+
+    a, b = ref.make_operand(simple, 132, 128, seed=1), ref.make_operand(simple, 256, 128, seed=2)
+    right = {"D": (132, 256), "half": (132, 128), "C": (132, 256), "row": (132,), "total": (256,)}
+    right["bias"] = (1,)
+
+    def case(**wrong):
+        tensors = [torch.zeros(shape, device="cuda") for shape in (right | wrong).values()]
+        return efc_cases.Case(epilogue, tensors, None)
+
+    run = efc_cases.compile_gemm(make_gemm(gpu, simple, epilogue), a, b, case())
+    run(a, b, case())
+    for name, shape in [
+        ("D", (132, 128)),
+        ("half", (132, 256)),
+        ("C", (128, 256)),
+        ("row", (256,)),
+        ("total", (132,)),
+        ("bias", (2,)),
+    ]:
+        with pytest.raises(ValueError, match=f"'{name}' of shape"):
+            run(a, b, case(**{name: shape}))
 
 
 @pytest.mark.parametrize("name", ACTIVATION_FUNCTIONS)

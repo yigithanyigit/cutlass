@@ -36,7 +36,7 @@ import efc_cases
 import efc_reference as ref
 from cutlass.cutlass_dsl import CuTeDSL
 from efc_suite import *  # noqa: F403 -- the suite's tests run in this module
-from efc_suite import make_case, make_gemm, run_and_check
+from efc_suite import make_case, make_gemm, run_and_check, test_efc_batches_of_tables
 from helpers.efc.dense_gemm.sm100 import DenseGemmEFC, DenseGemmEFCBlockScaled
 from helpers.efc.dense_gemm.sm103 import DenseGemmEFCBlockScaledSm103
 
@@ -75,6 +75,12 @@ def test_efc_half_tiles(gpu, simple, half, name):
         run = None
         for mnk in [(4, 128, 128), (260, 1056, 160), (4096, 4096, 256)]:
             run = run_and_check(gpu, simple, make_case(name, output), mnk, half, run)
+
+
+@pytest.mark.parametrize("half", [((64, 128), False, (1, 1)), ((128, 128), True, (2, 1))])
+def test_efc_half_tiles_with_tables(gpu, simple, half):
+    """Catches a split of BF16 values that lanes exchange as 32 bits."""
+    test_efc_batches_of_tables(gpu, simple, half, "n", cutlass.BFloat16)
 
 
 def test_efc_refuses_to_reduce_a_split_part_of_other_lanes(gpu):

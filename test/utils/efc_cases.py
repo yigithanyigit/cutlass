@@ -210,6 +210,75 @@ def activation(name):
     return build
 
 
+def complex_multiply(m, n, dtype, scale, level):
+    """Catches parts joined in the wrong order, or a joined value that is not full width:
+    a scale per column comes before the split, a bias per column after the join."""
+
+    def epilogue(efc_config, D, col_scale, real, imaginary, col_bias):
+        value = efc_config.accum() * col_scale.remap_modes[:, 0, :].load()
+        a, b = efc_config.accum_split(2, value)
+        value = efc_config.accum_join(a * real - b * imaginary, a * imaginary + b * real)
+        D.store(value + col_bias.remap_modes[:, 0, :].load())
+
+    d, scales, bias = _output(m, n, dtype), _normal(n, 12) * scale, _normal(n, 13) * level
+    real, imaginary = _as_fp32(0.6), _as_fp32(-0.8)
+
+    def reference(x):
+        a, b = x[:, 0::2] * scales[0::2].double(), x[:, 1::2] * scales[1::2].double()
+        value = torch.stack((a * real - b * imaginary, a * imaginary + b * real), 2).flatten(1)
+        largest = (a.abs() + b.abs()).repeat_interleave(2, 1) + bias.double().abs()
+        return value + bias.double(), largest
+
+    arguments = [d, scales, real, imaginary, bias]
+    return Case(epilogue, arguments, lambda p, e: ref.check(d, reference, p, e))
+
+
+def _repeated(table, n):
+    """What ``load(repeat=True)`` means: column ``i`` of the table for ``i % period``."""
+    return table[..., torch.arange(n, device="cuda") % table.shape[-1]]
+
+
+def scale_per_position(m, n, dtype, scale, level, period=100):
+    """Catches a repeating vector that does not start again at its period, in the middle
+    of a tile, or that starts again at each tile."""
+
+    def epilogue(efc_config, D, alpha, scales, bias):
+        value = efc_config.accum() * alpha * scales.remap_modes[:, 0, :].load(repeat=True)
+        D.store(value + bias.remap_modes[:, 0, :].load())
+
+    d, alpha, bias = _output(m, n, dtype), _as_fp32(scale), _normal(n, 13) * level
+    scales = _normal(period, 14)
+
+    def reference(x):
+        value = x * alpha * _repeated(scales, n).double()
+        return value + bias.double(), value.abs() + bias.double().abs()
+
+    return Case(epilogue, [d, alpha, scales, bias], lambda p, e: ref.check(d, reference, p, e))
+
+
+def rotation(m, n, dtype, scale, level, period=128):
+    """Catches a table read at another row or column: each pair of columns is turned by an
+    angle that depends on the row and on the pair's position in its period."""
+
+    def epilogue(efc_config, D, alpha, table):
+        a, b = efc_config.accum_split(2, efc_config.accum() * alpha)
+        cos, sin = efc_config.accum_split(2, table.load(repeat=True))
+        D.store(efc_config.accum_join(a * cos - b * sin, a * sin + b * cos))
+
+    angle = _normal((m, period // 2), 15) * 3
+    table = torch.stack((angle.cos(), angle.sin()), 2).flatten(1)
+    d, alpha = _output(m, n, dtype), _as_fp32(scale)
+
+    def reference(x):
+        x, every = x * alpha, _repeated(table, n).double()
+        a, b, cos, sin = x[:, 0::2], x[:, 1::2], every[:, 0::2], every[:, 1::2]
+        value = torch.stack((a * cos - b * sin, a * sin + b * cos), 2).flatten(1)
+        return value, (a.abs() + b.abs()).repeat_interleave(2, 1)
+
+    arguments = [d, alpha, table]
+    return Case(epilogue, arguments, lambda p, e: ref.check(d, reference, p, e))
+
+
 def _swiglu(gate, up):
     sigmoid = torch.sigmoid(gate)
     value = up * gate * sigmoid
@@ -287,7 +356,19 @@ def reductions(m, n, dtype, scale, level):
 
 CASES = {
     f.__name__: f
-    for f in (store, scalar, vectors, residual, mixed, swiglu, swiglu_of_columns, reductions)
+    for f in (
+        store,
+        scalar,
+        vectors,
+        residual,
+        mixed,
+        swiglu,
+        swiglu_of_columns,
+        complex_multiply,
+        scale_per_position,
+        rotation,
+        reductions,
+    )
 }
 
 
