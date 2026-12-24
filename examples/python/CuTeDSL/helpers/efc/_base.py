@@ -59,6 +59,7 @@ import typing
 
 import cutlass
 
+from . import _repeat
 from ._configuration import Configuration
 from ._helpers import (
     NEWLINE_AND_TAB,
@@ -331,7 +332,11 @@ class JIT(VariadicParameters):
             log(f"{TAB}source_mode_map {attributes.source_mode_map}")
             self.efc.jit.remapped_tensors[tensor_name] = remap_modes(
                 source=self.efc.jit.parameter[attributes.mapped_source],
-                target_shape=self.efc.output_shape,
+                target_shape=_repeat.view_shape(
+                    self.efc.output_shape,
+                    self.efc.jit.parameter[attributes.mapped_source],
+                    attributes,
+                ),
                 source_mode_map=attributes.source_mode_map,
                 info_tensor_name=tensor_name,
                 info_source_name=attributes.mapped_source,
@@ -725,6 +730,7 @@ class EFC(typing.Generic[JITT, KernelT]):
         log(f"{TAB}{self.read_tensor_names = }")
         log(f"{TAB}{self.written_tensor_names = }")
         log(f"{TAB}{self.remapped_tensor_names = }")
+        self.repeated_tables = _repeat.find_tables(self.parameter_attributes)
         # The epilogue parameters whose tensors TMA moves,
         # and the modes of each that map to M and N of the output tile.
         self.tma_tile_modes = {

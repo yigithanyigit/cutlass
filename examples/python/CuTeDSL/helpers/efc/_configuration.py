@@ -47,10 +47,12 @@ import cutlass
 """
 CUTLASS EFC Framework
 """
+from . import _repeat
 from ._helpers import (
     ACTIVATION_FUNCTIONS,
     SplitPart,
     analysis_result_of,
+    split_factor_of,
     check_accum_split_fragment,
     log,
     maximum,
@@ -187,9 +189,7 @@ class Configuration:
         log(f"Configuration.accum {self.phase = }")
         match self.phase:
             case Phase.ParameterAnalysis:
-                log("Configuration.accum ParameterAnalysis 42!")
-                # The answer to anything.
-                return cutlass.Float32(42)
+                return SplitPart(1)
 
             case Phase.ThreadOperation:
                 log(
@@ -282,8 +282,10 @@ class Configuration:
                 # One narrowed thread-to-value map is built per kernel, so a
                 # second factor would leave one of the two sets of parts with
                 # a map built for the other's width.
-                if isinstance(value, SplitPart):
+                if split_factor_of(value) is not None:
                     raise ValueError("accum_split() cannot split a part again.")
+                if value is not None and not isinstance(value, SplitPart):
+                    raise ValueError("accum_split() cannot split a scalar.")
                 previous = self.efc.accum_split_factor
                 if previous is not None and previous != num_parts:
                     raise ValueError(
@@ -300,8 +302,10 @@ class Configuration:
             case Phase.ThreadOperation:
                 fragment = self.epilogue_context.acc_frag
                 if value is not None:
-                    fragment = cutlass.cute.make_fragment_like(fragment, value.dtype)
-                    fragment.store(value)
+                    # The type that a split across lanes can shuffle.
+                    dtype = cutlass.Float32
+                    fragment = cutlass.cute.make_fragment_like(fragment, dtype)
+                    fragment.store(value.to(dtype))
                 return self._accum_split_fragment(num_parts, fragment)
 
             case Phase.PyTorchEvaluation:
@@ -322,6 +326,85 @@ class Configuration:
                 raise NotImplementedError(
                     f"accum_split() not implemented for phase {self.phase}"
                 )
+
+    def accum_join(self, *parts):
+        """Put ``accum_split`` parts next to each other again, in full width.
+
+        The inverse of ``accum_split``: element ``num_parts * i + p`` of a
+        row is element ``i`` of ``parts[p]``::
+
+            a, b = efc_config.accum_split(2)
+            D.store(efc_config.accum_join(b, a))    # swap neighbour columns
+
+        The result has the accumulator's width and combines with every
+        value that has it.
+
+        :param parts: One value per part of the epilogue's split, each made
+            of parts and scalars.
+        :return: The joined value.
+        :raises ValueError: If the number of values is not the split factor,
+            or one of them has the full width.
+        """
+        num_parts = self.efc.accum_split_factor
+        if len(parts) != num_parts:
+            raise ValueError(
+                f"accum_join() needs one value for each part of an accum_split, "
+                f"got {len(parts)}; the epilogue's split factor is {num_parts}."
+            )
+        match self.phase:
+            case Phase.ParameterAnalysis:
+                if split_factor_of(analysis_result_of(*parts)) is None:
+                    raise ValueError("accum_join() needs accum_split parts.")
+                return SplitPart(1)
+
+            case Phase.ThreadOperation:
+                return self._accum_join_fragment(parts)
+
+            case Phase.PyTorchEvaluation:
+                import torch
+
+                device = self.accum_value.device
+                parts = [torch.as_tensor(part, device=device) for part in parts]
+                return torch.stack(torch.broadcast_tensors(*parts), 2).flatten(1, 2)
+
+            case _:
+                raise NotImplementedError(
+                    f"accum_join() not implemented for phase {self.phase}"
+                )
+
+    def _accum_join_fragment(self, parts):
+        """Write the parts through the view that ``_accum_split_fragment`` reads,
+        or keep this lane's own part where every lane has gathered all of them."""
+        num_parts, dtype = len(parts), self.efc.operation.epi_dtype
+        joined = cutlass.cute.make_fragment_like(self.epilogue_context.acc_frag, dtype)
+        n = cutlass.cute.size(joined)
+        across_lanes = self.epilogue_context.accum_split_across_lanes
+        like = next(p for p in parts if isinstance(p, cutlass.cute.TensorSSA))
+        values = []
+        for part in parts:
+            if not isinstance(part, cutlass.cute.TensorSSA):
+                part = cutlass.cute.full_like(like, part, dtype)
+            values.append(part.to(dtype))
+        if across_lanes:
+            own_part = cutlass.cute.arch.lane_idx() % num_parts
+            flat = cutlass.cute.make_tensor(
+                joined.iterator, cutlass.cute.make_layout(n)
+            )
+            for i in range(n):
+                value = values[0][i]
+                for p in range(1, num_parts):
+                    value = cutlass.select_(own_part == p, values[p][i], value)
+                flat[i] = value
+        else:
+            interleaved = cutlass.cute.make_tensor(
+                joined.iterator,
+                cutlass.cute.make_layout(
+                    (num_parts, n // num_parts), stride=(1, num_parts)
+                ),
+            )
+            for p in range(num_parts):
+                interleaved[p, None].store(values[p])
+        return joined.load()
 
     def _accum_split_fragment(self, num_parts: int, fragment) -> tuple:
         """Take ``num_parts`` strided views of a register fragment with the
@@ -512,7 +595,11 @@ class Configuration:
                 # tensor using the accumulator shape as the output (m, n, l).
                 remapped = torch_tensor_remap_modes(
                     self.args[source.name],
-                    tuple(self.accum_value.shape),
+                    _repeat.view_shape(
+                        tuple(self.accum_value.shape),
+                        self.args[source.name],
+                        self.efc.parameter_attributes[mangled_name],
+                    ),
                     source_mode_map,
                 )
                 log(
@@ -773,8 +860,9 @@ class Configuration:
                 case Phase.ParameterAnalysis:
                     # Just return a value to go on with the fake evaluation, in
                     # the case the function is expected to return a result. It
-                    # will be ignored anyway in the opposite case.
-                    return 1
+                    # will be ignored anyway in the opposite case.  It is an
+                    # accumulator part if an operand is one.
+                    return analysis_result_of(*args, *kwargs.values())
 
                 case Phase.ThreadOperation:
                     # In the @cute.kernel context, just use the normal CuTe

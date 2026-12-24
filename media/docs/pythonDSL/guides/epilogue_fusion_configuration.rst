@@ -281,6 +281,30 @@ with a scalar, not with a loaded full-width tensor.
 ``accum_split(n, value)`` splits ``value`` instead, for example the accumulator
 times a scale per column.
 
+``accum_join(*parts)`` puts the parts next to each other again: the result has
+the full width and combines with every other full-width value.
+
+Tables That Repeat Along N
+--------------------------
+
+``load(repeat=True)`` reads column ``n % P`` of a tensor whose own extent along N
+is ``P``. The table exists once in memory, whatever the output's N is. With the
+split and the join, this multiplies each pair of columns, as a complex number, by
+a factor that depends on the row and on the position in a period:
+
+.. code-block:: python
+
+   def rotate_pairs(efc_config, D, table):    # table: (M, P), cos and sin in turn
+       a, b = efc_config.accum_split(2)
+       cos, sin = efc_config.accum_split(2, table.load(repeat=True))
+       D.store(efc_config.accum_join(a * cos - b * sin, a * sin + b * cos))
+
+A vector repeats after any number of columns:
+``scales.remap_modes[:, 0, :].load(repeat=True)``. The period of a matrix must be a
+multiple of the columns that the kernel loads at a time, between 16 and 128
+depending on the tile and on the types of the tensors; an MMA tile with 128 rows on two CTAs
+needs a multiple of the tile's N. A call with another period raises an error.
+
 Per-Tensor Data Transport
 -------------------------
 
@@ -347,6 +371,8 @@ Constraints
 - ``accum_split(n)`` needs an output N that is a multiple of ``n``, and splits a
   value once. Where several lanes hold one part (an MMA tiler M of 64 per CTA),
   that part cannot be reduced.
+- A tensor loaded with ``repeat=True`` uses the default transport and is not
+  accessed in another way in the same epilogue.
 - A block-scaled output uses TMA and is not remapped or written from
   ``accum_split`` parts. On Blackwell data center GPUs an fp4 output needs an
   MMA tiler M of 128 or 256.

@@ -58,6 +58,7 @@ from .._operation import (
     CompiledGemm,
     _DenseGemmEFCKernelBase,
     check_block_scales,
+    check_shapes,
     check_tma_strides,
 )
 
@@ -368,6 +369,24 @@ class _DenseGemmEFCJIT(common_efc.EFC.JIT):
         return common_efc.narrow_epi_tile_n(epi_tile, num_parts)
 
     @trace_in_mlir
+    def tensors_with_short_rows(self, epi_tile):
+        """The names of the tensors of which a subtile holds less than the 16 bytes of a
+        row that a TMA copy takes at least."""
+        names = []
+
+        def f(tensor, tensor_name, attributes):
+            # The columns of one run.
+            columns = cute.size(self.epi_tile_of(tensor_name, epi_tile)[1], mode=[0])
+            stride = tensor.stride[1]  # an int only if it is known here
+            is_contiguous = isinstance(stride, int) and stride == 1
+            is_short = columns * tensor.element_type.width < 128
+            if attributes.is_staged and is_contiguous and is_short:
+                names.append(tensor_name)
+
+        self.foreach_non_degenerate_tensor(f)
+        return names
+
+    @trace_in_mlir
     def compute_stage(self):
         """Get the contribution from the tensors used in the EFC to the
         pipeline stage numbers."""
@@ -382,10 +401,16 @@ class _DenseGemmEFCJIT(common_efc.EFC.JIT):
         # ``compute_stages`` for how it folds into the budget.
         self.smem_size_of_tile_buffers = 0
 
+        short = self.tensors_with_short_rows(self.operation.epi_tile)
+        if short:
+            raise ValueError(
+                f"A subtile holds less than 16 bytes, one TMA copy, of the rows of "
+                f"{short}: use a type with more bits or fewer accum_split parts."
+            )
+
         def f(tensor, tensor_name, attributes):
             if not attributes.is_staged:
                 return
-
             smem_size_in_bytes_of_a_pipeline_stage = cutlass.cute.size_in_bytes(
                 tensor.element_type,
                 cutlass.utils.blackwell_helpers.make_smem_layout_epi(
@@ -1314,6 +1339,7 @@ class _DenseGemmEFCKernel(_DenseGemmEFCKernelBase):
         # cp.async TiledCopy per ``ASYNC_GMEM_LOAD`` tensor; consumed
         # in ``load_tensor_subtiles`` to issue the per-subtile copies.
         self.tiled_copy_g2s = {}
+        self.load_partition = tidx, epi_tile
 
         def f(tensor_name, attributes):
             # Three-way dispatch: direct sync (no staging),
@@ -1372,6 +1398,29 @@ class _DenseGemmEFCKernel(_DenseGemmEFCKernelBase):
 
         self.foreach_read_tensor(f)
 
+    def repeated_subtile(self, tensor_name, subtile_idx):
+        """The columns of a repeating matrix that one subtile loads: its view, moved by
+        whole periods, cut as every other tensor."""
+        tidx, epi_tile = self.load_partition
+        tile_n = self.load_tile_coord_mnl[1]
+        rows, columns = (cute.size(layout) for layout in epi_tile)
+        subtiles_m = self.operation.cta_tile_shape_mnk[0] // rows
+        first_column = (
+            tile_n * self.operation.mma_tiler[1] + subtile_idx // subtiles_m * columns
+        )
+        table = common_efc.rebase(
+            self.parameter[f"{tensor_name}_tma_tensor_read"], first_column
+        )
+        _, _, partitioned = self.operation.epilogue_gmem_copy_and_partition(
+            tidx,
+            self.parameter[f"{tensor_name}_tma_atom_read"],
+            self.partition_global_tensor(tensor_name, table),
+            epi_tile,
+            self.smem_read[tensor_name],
+        )
+        tile = partitioned[(None, None, None, *self.load_tile_coord_mnl)]
+        return cute.group_modes(tile, 1, cute.rank(tile))[(None, subtile_idx)]
+
     @trace_in_mlir
     def load_tensor_subtiles(self, subtile_idx, c_pipeline, c_pipeline_producer_state):
         """Load the subtiles of the EFC tensors."""
@@ -1428,7 +1477,9 @@ class _DenseGemmEFCKernel(_DenseGemmEFCKernelBase):
             # the caller.
             cutlass.cute.copy(
                 self.parameter[f"{tensor_name}_tma_atom_read"],
-                self.bGS_gC[tensor_name][(None, subtile_idx)],
+                self.repeated_subtile(tensor_name, subtile_idx)
+                if attributes.repeat
+                else self.bGS_gC[tensor_name][(None, subtile_idx)],
                 self.bGS_sC[tensor_name][(None, c_pipeline_producer_state.index)],
                 tma_bar_ptr=c_pipeline.producer_get_barrier(c_pipeline_producer_state),
             )
@@ -1628,6 +1679,7 @@ class DenseGemmEFC:
         # ``_create_tiled_mma`` / ``_create_tiled_mma_sfb``; every SF code
         # path below is const_expr-pruned when the flag is off.
         self.has_scale_factors = False
+        self.repeat_columns = 1
         self.sf_dtype: type[cutlass.Numeric] | None = None
         self.sf_vec_size: int | None = None
         # Set specialized warp ids:
@@ -1738,14 +1790,21 @@ class DenseGemmEFC:
 
         # Compute epilogue (EPI_TILE_M, EPI_TILE_N) subtile of cta_tile_shape_mnk
         # according to some heuristics.
-        self.epi_tile = sm100_utils.compute_epilogue_tile_shape(
-            self.cta_tile_shape_mnk,
-            self.use_2cta_instrs,
-            layout_d=self.d_layout,
-            elem_ty_d=self.d_dtype,
-            layout_c=self.c_layout,
-            elem_ty_c=self.c_dtype,
-        )
+        def epi_tile_for(d_dtype):
+            return sm100_utils.compute_epilogue_tile_shape(
+                self.cta_tile_shape_mnk,
+                self.use_2cta_instrs,
+                layout_d=self.d_layout,
+                elem_ty_d=d_dtype,
+                layout_c=self.c_layout,
+                elem_ty_c=self.c_dtype,
+            )
+
+        self.epi_tile = epi_tile_for(self.d_dtype)
+        if self.efc.jit.tensors_with_short_rows(self.epi_tile):
+            # The rows of an ``accum_split`` output are shorter than its type tells.
+            # The narrowest type gives the widest subtile.
+            self.epi_tile = epi_tile_for(cutlass.Float4E2M1FN)
         log(f"{self.epi_tile = !s}")
 
         # Shared memory capacity of the compilation target.
@@ -1907,6 +1966,11 @@ class DenseGemmEFC:
 
         # Setup attributes that depend on gemm inputs
         self._setup_attributes()
+        # A subtile loads this many adjacent columns; with two runs of columns, only
+        # a period of whole MMA tiles keeps both runs in one period.
+        columns = cute.size(self.epi_tile[1])
+        is_one_run = cute.cosize(self.epi_tile[1]) == columns
+        self.repeat_columns = columns if is_one_run else self.mma_tiler[1]
 
         mainloop_arguments = self._create_mainloop_arguments(a, b, sfa, sfb)
 
@@ -4156,6 +4220,7 @@ class DenseGemmEFC:
     ):
         """Shared body of ``compile``; ``operands`` are the mainloop's tensors."""
         self.efc.compile(*supplemental_arguments)
+        self.repeat_columns = 1  # not known yet
         self.check_arguments(*operands, stream, *supplemental_arguments)
         kernel = cutlass.cute.compile(
             self,
@@ -4165,7 +4230,16 @@ class DenseGemmEFC:
             *supplemental_arguments,
             **options,
         )
+        # The columns that a subtile loads, and so the legal periods, are known now.
+        self._check_tables(
+            dict(zip(self.efc.epilogue_parameter_names, supplemental_arguments))
+        )
         return CompiledGemm(kernel, self.check_arguments)
+
+    def _check_tables(self, supplemental):
+        for name, mode, is_matrix in self.efc.repeated_tables:
+            columns = self.repeat_columns if is_matrix else 1
+            common_efc.check_table(name, supplemental[name], mode, columns)
 
     @staticmethod
     def _check_operand_majors(a, b):
@@ -4190,11 +4264,13 @@ class DenseGemmEFC:
         check_tma_strides("B", b)
         names = self.efc.epilogue_parameter_names
         supplemental = dict(zip(names, arguments[-len(names) :]))
+        shape_mnl = (a.shape[0], b.shape[0], a.shape[2])
+        check_shapes(self.efc.parameter_attributes, supplemental, shape_mnl)
+        self._check_tables(supplemental)
         for name, tile_modes in self.efc.tma_tile_modes:
             check_tma_strides(name, supplemental[name], tile_modes)
         for name, argument in supplemental.items():
             output_name = self.efc.parameter_attributes[name].scales_of
             if output_name is not None:
                 output = supplemental[output_name]
-                shape_mnl = (a.shape[0], b.shape[0], a.shape[2])
                 check_block_scales(name, argument, output_name, output, shape_mnl)

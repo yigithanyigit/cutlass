@@ -90,6 +90,7 @@ from ._helpers import (
     trace_in_mlir,
 )
 from ._remap import remap_modes, torch_tensor_remap_modes
+from ._repeat import check_table, rebase
 from ._tensor import (
     Transport,
     is_valid_reduce_destination_dtype,
@@ -112,6 +113,8 @@ __all__ = [
     "log",
     "mark_mlir",
     "SplitPart",
+    "check_table",
+    "rebase",
     "analysis_result_of",
     "narrow_epi_tile_n",
     "num_scale_elements",

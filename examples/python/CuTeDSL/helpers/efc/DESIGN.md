@@ -90,9 +90,11 @@ def epilogue(efc_config, C, D, alpha, beta, X, x_factor, Y):
 | `efc_config` | **Must** be the first parameter name (enforced by the framework) |
 | `efc_config.accum()` | Access the MMA accumulator (`A x B` result) |
 | `efc_config.accum_split(num_parts)` | Split the accumulator into `num_parts` N-interleaved parts, for gated activations fused onto a single MMA. See [Accumulator Splitting (Gated Activations)](#10-accumulator-splitting-gated-activations) |
+| `efc_config.accum_join(*parts)` | Put `accum_split` parts next to each other again, in full width |
 | `efc_config.swiglu()` / `geglu()` / `reglu()` / `gated(gate_activation)` | A gated linear unit `up * activation(gate)` from a two-way split, without naming the halves. See [Gate Shorthands](#gate-shorthands) |
 | `tensor.load()` | Read a supplemental tensor from global memory |
 | `tensor.load(via=...)` | Read through an explicit data transport. See [Per-Tensor Transport](#per-tensor-transport) |
+| `tensor.load(repeat=True)` | Read column `n % P` of a tensor with `P` columns |
 | `tensor.store(value)` | Write a value to a supplemental tensor in global memory |
 | `tensor.store(value, via=...)` | Write through an explicit data transport. See [Per-Tensor Transport](#per-tensor-transport) |
 | `tensor.reduce(value, op=...)` | Atomically combine the per-tile fold of `value` into a low-rank destination — a single element (all-`:` subscript) or a kept-axis vector (e.g. `[:, 0, :]`).  See [Reduction](#9-reduction) |
@@ -1595,6 +1597,29 @@ Rejected: reducing a split part onto kept axes, which are partitioned
 at the accumulator's width.  The scalar (all-`:`) fold is
 width-agnostic and supported.
 
+### Joining parts
+
+`accum_join(*parts)` is the inverse of `accum_split`, and has its two placements.  Where a
+thread holds adjacent columns, the parts are written through the strided views that the split
+reads.  Where the split gathered the parts of several lanes, each lane keeps the element at its
+own column: no shuffle is needed.  The result has the fragment's own layout, so every full-width
+value combines with it.
+
+### Tables that repeat
+
+`load(repeat=True)` reads column `n % P` of a tensor with `P` columns.  The view of the tensor
+keeps its own extent along N, and nothing else in the pipeline knows about the repetition:
+
+- A vector goes through the tile vectors' buffer.  Slot `i` of the tile's buffer takes element
+  `(first column + i) % P`, so any `P` is legal.
+- A matrix goes through TMA, one copy per subtile.  `_repeat.rebase` moves the start of the view
+  back by whole periods, `floor(n / P) * P` for the subtile's first column `n`.  The unchanged
+  partitions then address the right columns.
+
+A copy of a matrix must not cross the end of a period, so `P` must be a multiple of the
+subtile's columns (of the MMA tile's N where a subtile has two runs of columns).  The compilation
+fixes that number, so `compile` checks it after the trace, and so does every call.
+
 ---
 
 ## 11. Built-in Activation Functions
@@ -2157,6 +2182,7 @@ and example files under
 | `_helpers.py` | Leaf utility module (no sibling imports): logging (`log`, `if_debug`, `if_info`, `mark_mlir`, `trace_in_mlir`), naming (`create_named_epilogue`, `NEWLINE_AND_TAB`, `TAB`, `ACTIVATION_FUNCTIONS`), element-wise CuTe helpers (`maximum`, `minimum`), and the `accum_split` support (`check_accum_split_fragment`, `accum_split_across_lanes`, `extend_split_n`, `narrow_epi_tile_n`, `SplitPart`, `analysis_result_of`, `split_factor_of`) |
 | `_phase.py` | The `Phase` enum (`ParameterAnalysis` / `ThreadOperation` / `PyTorchEvaluation`), exposed on the `EFC` class as `EFC.Phase` via a class-body `ClassVar` alias |
 | `_remap.py` | Tensor mode-remapping helpers (CuTe and PyTorch) used by both phases |
+| `_repeat.py` | Tables that repeat along N: shape of the view, checks, and the shift of the view by whole periods |
 | `_tensor.py` | `Tensor` proxy with `.load()` / `.store()` / `.reduce()` / `.remap_modes[...]`, the `_RemapModesAccessor` subscript helper, the `_ensure_no_reduce_read_conflict` invariant called from both `load()` and `reduce()`, and the `_emit_warpgroup_reduce` `@cute.jit` skeleton (plus the four `_op_*` Python helpers it consults for per-op identity / warp-reduce / cross-warp combine / final atomic) that emits the cross-warp fold for scalar reductions, and `_emit_axis_reduce` that emits the per-element atomic scatter for kept-axis (row / column) reductions; exposed as `EFC.Tensor` / `EFC._RemapModesAccessor` via class-body `ClassVar` aliases |
 | `_configuration.py` | `Configuration`: phase-specialized epilogue dispatcher, `accum()`, `accum_split()` with its in-thread re-view and cross-lane gather, `gated()` and the `swiglu` / `geglu` / `reglu` shorthands, built-in activation functions, `__getattr__` chameleon dispatch; exposed as `EFC.Configuration` via a class-body `ClassVar` alias |
 | `_base.py` | Core framework: `VariadicParameters`, `JIT` / `Kernel` companion base classes, `_OperationProtocol`, the outer `EFC` class. `EFC.Phase` / `EFC.Tensor` / `EFC._RemapModesAccessor` / `EFC.Configuration` / `EFC.JIT` / `EFC.Kernel` are class-body `ClassVar` aliases reachable through normal class-attribute lookup |

@@ -56,7 +56,8 @@ from cutlass.cute.typing import Float32, Int32, Uint32
 """
 CUTLASS EFC Framework
 """
-from ._helpers import log, split_factor_of
+from . import _repeat
+from ._helpers import SplitPart, log, split_factor_of
 from ._phase import Phase
 
 if typing.TYPE_CHECKING:
@@ -555,20 +556,26 @@ def _emit_axis_reduce_smem_flush(
 def _emit_tile_vector_copies(copies, num_epi_warps, first_epi_warp_id):
     """Copy vectors to SMEM, each split over the epilogue warps.  No barrier here.
 
-    ``copies`` holds ``(smem_buf, vector, valid, extent)`` tuples: the first
-    ``valid`` of ``extent`` elements exist, and the slots past them repeat the
-    last one, which only elements outside the output read.  All loads start
-    before the first store waits for its value, so the GMEM latencies overlap.
+    ``copies`` holds ``(smem_buf, vector, valid, extent, first)`` tuples: the
+    first ``valid`` of ``extent`` elements exist, and the slots past them repeat
+    the last one, which only elements outside the output read.  With ``first``
+    the vector repeats after ``valid`` elements and slot 0 takes that one.  All
+    loads start before the first store waits for its value, so the GMEM latencies
+    overlap.
     """
     stores = []
     for i in cutlass_dsl.range_constexpr(len(copies)):
-        smem_buf, vector, valid, extent = copies[i]
+        smem_buf, vector, valid, extent, first = copies[i]
         epi_tidx, num_epi_threads, n_stripes = _epilogue_stripe(
             extent, num_epi_warps, first_epi_warp_id
         )
         for s in cutlass_dsl.range_constexpr(n_stripes):
             slot = epi_tidx + s * num_epi_threads
-            stores.append((smem_buf, extent, slot, vector[min(slot, valid - 1)]))
+            if cutlass_dsl.const_expr(first is None):
+                value = vector[min(slot, valid - 1)]
+            else:
+                value = vector[(first + slot) % valid]
+            stores.append((smem_buf, extent, slot, value))
     for i in cutlass_dsl.range_constexpr(len(stores)):
         smem_buf, extent, slot, value = stores[i]
         if slot < extent:
@@ -746,6 +753,8 @@ class Tensor:
         # from, or None when it spans the output's full N.  Stamped at
         # ``ParameterAnalysis`` from the stored value's provenance.
         accum_split_parts: int = None
+        # The tensor repeats along N (``load(repeat=True)``).
+        repeat: bool = False
         # The name of the tensor to be remapped.
         mapped_source: str = None
         # The remapping modes to define the new tensor in respect to the
@@ -952,6 +961,7 @@ class Tensor:
         *,
         via: Transport | None = None,
         num_bits_per_copy: int | None = None,
+        repeat: bool = False,
     ):
         """Load a tensor value inside the EFC function.
 
@@ -968,6 +978,10 @@ class Tensor:
         ``None`` means "auto-derive in the kernel from the per-thread
         fragment's max-common-layout, capped at 256 bits".
 
+        With ``repeat`` the tensor may have any extent ``P`` along N and
+        column ``n`` of the result is its column ``n % P``: a value per
+        position in a group of ``P`` columns, without a copy in full width.
+
         Raises ``ValueError`` at ``ParameterAnalysis`` time if the same
         destination is also a ``.reduce()`` target -- the cross-CTA
         atomic emitted on the reduce side races against any concurrent
@@ -975,9 +989,10 @@ class Tensor:
         the same ``_ensure_no_reduce_read_conflict`` helper, so the
         diagnostic fires regardless of which call happens first.
         """
+        is_vector = self.attributes.kept_tile_axis is not None
+        default_via = Transport.TILE_GMEM_LOAD if is_vector else Transport.TMA
         if via is None:
-            is_vector = self.attributes.kept_tile_axis is not None
-            via = Transport.TILE_GMEM_LOAD if is_vector else Transport.TMA
+            via = default_via
         if via not in _LOAD_TRANSPORTS:
             raise ValueError(
                 f"Tensor.load() ``via`` must be one of "
@@ -989,6 +1004,13 @@ class Tensor:
         )
         match self.phase:
             case Phase.ParameterAnalysis:
+                if repeat:
+                    _repeat.check_load(self.name, self.attributes, via, default_via)
+                if self.attributes.is_read and self.attributes.repeat != repeat:
+                    raise ValueError(
+                        f"Tensor {self.name!r} is loaded with and without repeat."
+                    )
+                self.attributes.repeat = repeat
                 self._record_copy_options(via, num_bits_per_copy)
                 # Record that the tensor is read:
                 self.attributes.is_read = True
@@ -1001,8 +1023,7 @@ class Tensor:
                 # A narrowed tensor cannot be read back; see
                 # ``_ensure_split_not_read``.
                 _ensure_split_not_read(self.attributes, self.name)
-                # Some value to have expression evaluation happy
-                return 1
+                return SplitPart(1)
 
             case Phase.ThreadOperation:
                 # All paths populate ``epilogue_context.load[name]``:
@@ -1018,7 +1039,11 @@ class Tensor:
                 )
 
             case Phase.PyTorchEvaluation:
-                return self.configuration.args[self.name]
+                value = self.configuration.args[self.name]
+                if repeat:
+                    columns = range(self.configuration.accum_value.shape[1])
+                    value = value[:, [n % value.shape[1] for n in columns]]
+                return value
 
             case _:
                 raise NotImplementedError(
@@ -1073,9 +1098,9 @@ class Tensor:
         match self.phase:
             case Phase.ParameterAnalysis:
                 self._record_copy_options(via, num_bits_per_copy)
+                self._record_split_provenance(value)
                 # Record that the tensor is written:
                 self.attributes.is_written = True
-                self._record_split_provenance(value)
                 if scales is not None:
                     self._record_scales(scales)
 
@@ -1158,14 +1183,16 @@ class Tensor:
         :raises ValueError: If two stores to this tensor disagree.
         """
         num_parts = split_factor_of(value)
+        if (
+            self.attributes.is_written
+            and self.attributes.accum_split_parts != num_parts
+        ):
+            raise ValueError(
+                f"Tensor '{self.name}' is stored accum_split parts and a value of "
+                f"full width."
+            )
         if num_parts is None:
             return
-        previous = self.attributes.accum_split_parts
-        if previous is not None and previous != num_parts:
-            raise ValueError(
-                f"Tensor '{self.name}' is stored accum_split({previous}) parts "
-                f"and accum_split({num_parts}) parts."
-            )
         self.attributes.accum_split_parts = num_parts
         log(f"Tensor._record_split_provenance {self.name} -> {num_parts}")
         _ensure_split_not_read(self.attributes, self.name)

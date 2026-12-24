@@ -457,13 +457,15 @@ def narrow_epi_tile_n(epi_tile, num_parts: int):
 
 
 class SplitPart:
-    """A ParameterAnalysis dummy carrying its ``accum_split`` provenance.
+    """A ParameterAnalysis dummy for a value that varies over the output, with its width:
+    ``1 / num_parts`` of the accumulator's columns, so 1 for a value of full width.
 
     That phase evaluates the epilogue over dummy values to discover
     structure -- which tensors are read, which are written.  Propagating
-    the split factor through arithmetic extends that to a third fact:
+    the width through arithmetic extends that to a third fact:
     which tensors receive accumulator parts, and so tile narrower along N
     than the accumulator.  ``Tensor.store`` reads it off the stored value.
+    A scalar stays a number: it combines with every width.
 
     Only the arithmetic an epilogue body performs is defined; the value
     itself is meaningless, as it is for every other dummy in this phase.
@@ -477,16 +479,18 @@ class SplitPart:
     def __repr__(self) -> str:
         return f"SplitPart({self.num_parts})"
 
+    def to(self, dtype) -> "SplitPart":
+        return self
+
     def combined_with(self, other) -> "SplitPart":
         """Propagate this mark across a binary operation.
 
-        :raises ValueError: If ``other`` carries a different split factor,
-            which would leave the result's width ambiguous.
+        :raises ValueError: If ``other`` has another width.
         """
         if isinstance(other, SplitPart) and other.num_parts != self.num_parts:
             raise ValueError(
-                f"Cannot combine accum_split({self.num_parts}) and "
-                f"accum_split({other.num_parts}) parts in one expression."
+                f"Cannot combine values of 1/{self.num_parts} and "
+                f"1/{other.num_parts} of the output's columns in one expression."
             )
         return SplitPart(self.num_parts)
 
@@ -496,6 +500,11 @@ def _install_split_part_operators():
     for name in ("add", "sub", "mul", "truediv", "floordiv", "mod", "pow"):
         setattr(SplitPart, f"__{name}__", SplitPart.combined_with)
         setattr(SplitPart, f"__r{name}__", SplitPart.combined_with)
+    for name in ("and", "or", "xor"):
+        setattr(SplitPart, f"__{name}__", SplitPart.combined_with)
+        setattr(SplitPart, f"__r{name}__", SplitPart.combined_with)
+    for name in ("lt", "le", "gt", "ge", "eq", "ne"):
+        setattr(SplitPart, f"__{name}__", SplitPart.combined_with)
     for name in ("neg", "pos", "abs"):
         setattr(SplitPart, f"__{name}__", lambda self: SplitPart(self.num_parts))
 
@@ -505,21 +514,21 @@ _install_split_part_operators()
 
 def split_factor_of(value):
     """The ``accum_split`` factor ``value`` was derived from, or None."""
-    return value.num_parts if isinstance(value, SplitPart) else None
+    is_part = isinstance(value, SplitPart) and value.num_parts > 1
+    return value.num_parts if is_part else None
 
 
 def analysis_result_of(*values):
     """The ParameterAnalysis dummy an elementwise operation returns.
 
-    An elementwise operation maps each element in place, so a value built
-    from ``accum_split`` parts is itself that many times narrower along N
-    -- the mark has to survive the operation for ``Tensor.store`` to see
-    it.  Marks with different factors reject, exactly as arithmetic
-    between two parts does.
+    An elementwise operation maps each element in place, so its result has
+    the width of its operands, and the mark has to survive the operation for
+    ``Tensor.store`` to see it.  Operands of different widths reject, exactly
+    as arithmetic between them does.
 
     :param values: The operation's operands, marked or not.
     :return: A ``SplitPart`` when any operand carries one, else ``1``.
-    :raises ValueError: If two operands carry different split factors.
+    :raises ValueError: If two operands have different widths.
     """
     marks = [value for value in values if isinstance(value, SplitPart)]
     if not marks:

@@ -104,11 +104,44 @@ def check_scale_buffer(name, scales):
         )
 
 
+def check_shapes(parameter_attributes, supplemental, shape_mnl):
+    """Check that every tensor of the epilogue has the extents that it is accessed with.
+
+    :param supplemental: The epilogue's arguments by name.
+    :param shape_mnl: The shape of the GEMM's output.
+    :raises ValueError: If an extent of a tensor differs.
+    """
+    for name, attributes in parameter_attributes.items():
+        source_name = attributes.mapped_source or name
+        is_accessed = attributes.is_read or attributes.is_written
+        if not is_accessed or attributes.scales_of is not None:
+            continue
+        shape = tuple(supplemental[source_name].shape)
+        if attributes.degenerate_to_scalar:
+            if math.prod(shape) != 1:
+                raise ValueError(f"{source_name!r} of shape {shape} needs one element.")
+            continue
+        rows, columns, batches = shape_mnl
+        extents = (rows, columns // (attributes.accum_split_parts or 1), batches)
+        modes = attributes.source_mode_map or (0, 1, 2)
+        if len(shape) <= max(mode for mode in modes if mode is not True):
+            raise ValueError(f"{source_name!r} of shape {shape} needs more modes.")
+        for output_mode, mode in enumerate(modes):
+            if mode is True or (output_mode == 1 and attributes.repeat):
+                continue
+            if shape[mode] != extents[output_mode]:
+                raise ValueError(
+                    f"Tensor {source_name!r} of shape {shape} needs the extent "
+                    f"{extents[output_mode]} in mode {mode}, for an output "
+                    f"{shape_mnl}."
+                )
+
+
 def check_block_scales(name, scales, output_name, output, shape_mnl):
     """Check that the epilogue can write the block scales of ``output`` to ``scales``.
 
     :param shape_mnl: The shape of the GEMM's output.
-    :raises ValueError: If the output's type or shape cannot have block scales, or
+    :raises ValueError: If the output's type or N cannot have block scales, or
         the buffer has another type or size.
     """
     if output.element_type not in common_efc.BLOCK_SCALED_OUTPUTS:
@@ -117,11 +150,6 @@ def check_block_scales(name, scales, output_name, output, shape_mnl):
             f"(MXFP8); got {output.element_type}."
         )
     dtype, block_size, _ = common_efc.BLOCK_SCALED_OUTPUTS[output.element_type]
-    if tuple(output.shape) != shape_mnl:
-        raise ValueError(
-            f"{output_name} must have the shape of the output, {shape_mnl}; got "
-            f"{tuple(output.shape)}."
-        )
     rows, columns, batch = shape_mnl
     if output.stride[1] != 1 or columns % block_size != 0:
         raise ValueError(
@@ -584,13 +612,18 @@ class _DenseGemmEFCKernelBase(common_efc.EFC.Kernel):
         copies = []
         for tensor_name in self.tTR_sC_tile:
             attributes = self.efc.parameter_attributes[tensor_name]
-            vector, valid = self.tile_vector(
-                self.parameter[f"{tensor_name}_gmem_tensor_read"],
-                attributes.kept_tile_axis,
-                mma_tile_coord_mnl,
-            )
+            view = self.parameter[f"{tensor_name}_gmem_tensor_read"]
             extent = self.operation.tile_buffer_extent(attributes)
-            copies.append((self.smem_tile[tensor_name], vector, valid, extent))
+            if attributes.repeat:
+                _, tile_n, batch = mma_tile_coord_mnl
+                vector, valid = view[(0, None, batch)], view.shape[1]
+                first = tile_n * extent
+            else:
+                first = None
+                vector, valid = self.tile_vector(
+                    view, attributes.kept_tile_axis, mma_tile_coord_mnl
+                )
+            copies.append((self.smem_tile[tensor_name], vector, valid, extent, first))
         if copies:
             epi_warp_id = self.operation.epilogue_warp_id
             common_efc._tensor._emit_tile_vector_copies(
@@ -879,6 +912,7 @@ class _DenseGemmEFCKernelBase(common_efc.EFC.Kernel):
         # In the case there is no supplemental tensor to load in the
         # epilogue:
         self._subtile_cnt = 0
+        self.load_tile_coord_mnl = mma_tile_coord_mnl
 
         def f(tensor_name, attributes):
             if attributes.is_direct:
