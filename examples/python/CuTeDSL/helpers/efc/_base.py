@@ -738,9 +738,9 @@ class EFC(typing.Generic[JITT, KernelT]):
         log(f"{TAB}{self.written_tensor_names = }")
         log(f"{TAB}{self.remapped_tensor_names = }")
         self.repeated_tables = _repeat.find_tables(self.parameter_attributes)
-        # The epilogue parameters whose tensors TMA moves,
+        # The epilogue parameters that TMA or cp.async move,
         # and the modes of each that map to M and N of the output tile.
-        self.tma_tile_modes = {
+        self.staged_tile_modes = {
             (
                 attributes.mapped_source or name,
                 tuple(
@@ -748,10 +748,12 @@ class EFC(typing.Generic[JITT, KernelT]):
                     for m in (attributes.source_mode_map or (0, 1))[:2]
                     if m is not True
                 ),
+                attributes.transport.name,
+                (attributes.num_bits_per_copy or 128) // 8,
             )
             for name, attributes in self.parameter_attributes.items()
             if name in self.used_tensor_names
-            and attributes.transport is Transport.TMA
+            and attributes.transport in (Transport.TMA, Transport.ASYNC_GMEM_LOAD)
             and attributes.reduce_op is None
             and not attributes.degenerate_to_scalar
         }

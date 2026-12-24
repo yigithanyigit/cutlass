@@ -153,12 +153,16 @@ def test_efc_vector_transports(gpu, simple, via, tile):
         )
 
 
-def test_efc_async_loads_stay_inside(gpu):
-    """Catches a cp.async copy past the end of the tensor, in the last tile of M or N.  The
-    tensors end at unmapped memory; a fault ends the CUDA context, hence the child."""
-    operation = gpu.OPERATIONS["fp8"]
+@pytest.mark.parametrize("kernel", efc_memcheck.KERNELS)
+def test_efc_stays_inside_tensors(gpu, kernel):
+    """Catches an access past the end of a tensor, in the last tile of M or N: cp.async and
+    direct accesses have no bounds check in hardware, unlike TMA."""
+    fmt = "nvfp4" if kernel == "block_scaled" else "fp8"
+    (tile_m, tile_n), _, (cluster_m, _) = gpu.BASE_TILE
+    operation = gpu.OPERATIONS[fmt]
     child = subprocess.run(
-        [sys.executable, efc_memcheck.__file__, operation.__module__, operation.__name__],
+        [sys.executable, efc_memcheck.__file__, operation.__module__, operation.__name__]
+        + [fmt, kernel, str(tile_m), str(tile_n), str(cluster_m)],
         env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
         capture_output=True,
         text=True,
@@ -569,18 +573,24 @@ def test_efc_refuses_one_total_per_batch(gpu, simple):
         (lambda t: t.reshape(-1)[: 256 * 129].view(256, 129)[:, :128], "16 bytes"),
     ],
 )
-@pytest.mark.parametrize("which", ["A", "D"])
+@pytest.mark.parametrize("which", ["A", "D", "C"])
 def test_efc_refuses_what_tma_cannot_address(gpu, simple, which, of, message):
-    """Catches a view whose address or strides the TMA descriptor cannot hold."""
+    """Catches a view whose address or strides the TMA descriptor cannot hold, or whose
+    rows (C) are not aligned for the copies of an asynchronous load."""
+
+    def epilogue(efc_config, D, C):
+        D.store(efc_config.accum() + C.load(via=Transport.ASYNC_GMEM_LOAD))
+
     a, b = ref.make_operand(simple, 256, 128, seed=1), ref.make_operand(simple, 128, 128, seed=2)
-    case = efc_cases.store(256, 128, torch.bfloat16, 1.0, 1.0)
+    d, c = (torch.zeros(256, 128, dtype=torch.bfloat16, device="cuda") for _ in "dc")
+    case = efc_cases.Case(epilogue, [d, c], None)
     run = efc_cases.compile_gemm(make_gemm(gpu, simple, case.epilogue), a, b, case)
     dtype = a.data.dtype if which == "A" else torch.bfloat16
     view = of(torch.zeros(256, 256, dtype=dtype, device="cuda"))
     if which == "A":
         a = dataclasses.replace(a, data=view)
     else:
-        case.arguments[0] = view
+        case.arguments["DC".index(which)] = view
     with pytest.raises(ValueError, match=message):
         run(a, b, case)
 

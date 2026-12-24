@@ -295,7 +295,8 @@ def epilogue_gmem_copy_and_partition_async(
         ``(EPI_TILE_M, EPI_TILE_N, STAGES)``.
     :param dtype: element type of the GMEM/SMEM tensor.
     :param num_load_warp_threads: thread count in the load warp.
-    :returns: ``(tiled_copy_g2s, bGS_sC, bGS_gC)`` shaped to match the
+    :returns: ``(tiled_copy_g2s, bGS_sC, bGS_gC, bGS_cC)``, the last one with the
+        coordinates of the elements of ``bGS_gC``, shaped to match the
         6-mode ``(copy_unit, EPI_M, EPI_N, tiles_m, tiles_n, tiles_l)``
         contract that ``prepare_tensor_load_for_subtiles`` /
         ``load_tensor_subtiles`` consume (the same shape the TMA path's

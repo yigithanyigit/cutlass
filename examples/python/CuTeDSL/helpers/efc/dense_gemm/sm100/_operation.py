@@ -59,7 +59,7 @@ from .._operation import (
     _DenseGemmEFCKernelBase,
     check_block_scales,
     check_shapes,
-    check_tma_strides,
+    check_strides,
 )
 
 """
@@ -1442,25 +1442,34 @@ class _DenseGemmEFCKernel(_DenseGemmEFCKernelBase):
         tile = partitioned[(None, None, None, *self.load_tile_coord_mnl)]
         return cute.group_modes(tile, 1, cute.rank(tile))[(None, subtile_idx)]
 
-    @trace_in_mlir
-    def async_load_predicate(self, tensor_name, subtile_idx):
-        """One flag per copied vector: whether its first element lies inside the tensor.
-        A TMA load has this check in hardware."""
+    @cute.jit
+    def copy_async(self, tensor_name: cutlass.Constexpr, subtile_idx, src, dst):
+        """Copy the elements inside the tensor with cp.async, which has no bounds check in
+        hardware, unlike TMA.  A copied vector that ends outside goes element by element."""
         coordinates = self.bGS_cC_partitioned[tensor_name][
             (None, None, None, *self.load_tile_coord_mnl)
         ]
         coordinates = cute.group_modes(coordinates, 1, cute.rank(coordinates))
         width = self.efc.parameter_attributes[tensor_name].num_bits_per_copy or 128
-        vectors = self.split_vectors(
-            coordinates[(None, subtile_idx)],
-            width // self.efc.jit.tensor_dtype[tensor_name].width,
+        elements = width // self.efc.jit.tensor_dtype[tensor_name].width
+        coordinates, src_vectors, dst_vectors = (
+            self.split_vectors(x, elements)
+            for x in (coordinates[(None, subtile_idx)], src, dst)
         )
         shape = self.parameter[f"{tensor_name}_gmem_tensor_read"].shape
-        num_vectors = cute.size(vectors.shape[0][1])
-        pred = cute.make_rmem_tensor((num_vectors,), cutlass.Boolean)
+        num_vectors = cute.size(coordinates.shape[0][1])
+        is_inside = cute.make_rmem_tensor((num_vectors,), cutlass.Boolean)
         for i in cutlass.range_constexpr(num_vectors):
-            pred[i] = cute.elem_less(vectors[((0, i),)], shape)
-        return pred
+            is_inside[i] = cute.elem_less(coordinates[((elements - 1, i),)], shape)
+        cute.copy(self.tiled_copy_g2s[tensor_name], src, dst, pred=is_inside)
+        for i in cutlass.range_constexpr(num_vectors):
+            if is_inside[i]:
+                pass
+            else:
+                for j in cutlass.range_constexpr(elements - 1):
+                    if cute.elem_less(coordinates[((j, i),)], shape):
+                        dst_vectors[((j, i),)] = src_vectors[((j, i),)]
+        cute.arch.fence_acq_rel_cta()
 
     @trace_in_mlir
     def load_tensor_subtiles(self, subtile_idx, c_pipeline, c_pipeline_producer_state):
@@ -1505,12 +1514,8 @@ class _DenseGemmEFCKernel(_DenseGemmEFCKernelBase):
                     ),
                     src.layout,
                 )
-                cutlass.cute.copy(
-                    self.tiled_copy_g2s[tensor_name],
-                    src,
-                    self.bGS_sC[tensor_name][(None, c_pipeline_producer_state.index)],
-                    pred=self.async_load_predicate(tensor_name, subtile_idx),
-                )
+                dst = self.bGS_sC[tensor_name][(None, c_pipeline_producer_state.index)]
+                self.copy_async(tensor_name, subtile_idx, src, dst)
                 return
             # TMA-staged read: hardware-async GMEM -> SMEM through the
             # descriptor.  The TMA copy's hardware completion drives
@@ -4017,7 +4022,7 @@ class DenseGemmEFC:
             # Check that the MMA and TMA can use the tensors (raises ValueError if not)
             self._check_operand_majors(a, b)
             for name, tensor in (("A", a), ("B", b), ("D", d)):
-                check_tma_strides(name, tensor)
+                check_strides(name, tensor)
         except (ValueError, cutlass.testing.CantImplementError) as e:
             raise cutlass.testing.CantImplementError(f"Configuration error: {e}")
 
@@ -4383,15 +4388,15 @@ class DenseGemmEFC:
                 f"of {num_parts}, got {b.shape[0]}."
             )
         self._check_operand_majors(a, b)
-        check_tma_strides("A", a)
-        check_tma_strides("B", b)
+        check_strides("A", a)
+        check_strides("B", b)
         names = self.efc.epilogue_parameter_names
         supplemental = dict(zip(names, arguments[-len(names) :]))
         shape_mnl = (a.shape[0], b.shape[0], a.shape[2])
         check_shapes(self.efc.parameter_attributes, supplemental, shape_mnl)
         self._check_tables(supplemental)
-        for name, tile_modes in self.efc.tma_tile_modes:
-            check_tma_strides(name, supplemental[name], tile_modes)
+        for name, tile_modes, *copy in self.efc.staged_tile_modes:
+            check_strides(name, supplemental[name], tile_modes, *copy)
         for name, argument in supplemental.items():
             output_name = self.efc.parameter_attributes[name].scales_of
             if output_name is not None:

@@ -28,12 +28,20 @@
 
 """Launches at the edges of a tile, to find accesses outside of a tensor.
 
-    PYTHONPATH=test/utils:examples/python/CuTeDSL python test/utils/efc_memcheck.py MODULE CLASS
+    PYTHONPATH=test/utils:examples/python/CuTeDSL python test/utils/efc_memcheck.py \\
+        MODULE CLASS FORMAT KERNEL TILE_M TILE_N CLUSTER_M [--sanitizer]
 
-A fault ends the CUDA context of the process, so tests run this file as a child.
+Every tensor ends at unmapped memory, or up to 15 bytes before it, and a fault ends the CUDA
+context of the process: tests run this file as a child.  An access before the start of a tensor
+or up to 15 bytes past its end shows only with the sanitizer.  ``--sanitizer`` takes PyTorch's memory instead, for a run under
+``compute-sanitizer --tool memcheck`` with PYTORCH_NO_CUDA_MEMORY_CACHING=1, and prints the
+addresses of the tensors.  The sanitizer does not see TMA, which cuts its copies at the bounds of
+the tensor in hardware.  Neither way sees an access that lands in another tensor.
 """
 
+import dataclasses
 import importlib
+import inspect
 import sys
 
 import cuda.bindings.driver as cuda
@@ -52,8 +60,9 @@ def _checked(result):
 
 
 def guarded(value):
-    """A copy of ``value`` whose last byte is the last byte of mapped memory, so that the
-    first access past its end faults.  The memory lives until the process ends."""
+    """A copy of ``value`` that ends where the mapped memory ends, so that an access past its
+    end faults.  Its start keeps the alignment of 16 bytes that a load may assume.  The
+    memory lives until the process ends."""
     prop = cuda.CUmemAllocationProp()
     prop.type = cuda.CUmemAllocationType.CU_MEM_ALLOCATION_TYPE_PINNED
     prop.location.type = cuda.CUmemLocationType.CU_MEM_LOCATION_TYPE_DEVICE
@@ -67,7 +76,7 @@ def guarded(value):
     _checked(cuda.cuMemMap(pointer, mapped, 0, _checked(cuda.cuMemCreate(mapped, prop, 0)), 0))
     _checked(cuda.cuMemSetAccess(pointer, mapped, [access], 1))
     storage = torch._C._construct_storage_from_data_pointer(pointer, torch.device("cuda:0"), mapped)
-    first = (mapped - value.nbytes) // value.element_size()
+    first = (mapped - value.nbytes) // 16 * 16 // value.element_size()
     return (
         torch.empty(0, dtype=value.dtype, device="cuda")
         .set_(storage, first, value.shape)
@@ -75,40 +84,103 @@ def guarded(value):
     )
 
 
-def async_loads(m, n):
-    """``Transport.ASYNC_GMEM_LOAD`` has no bounds check in hardware, unlike TMA."""
+def every_load(m, n, scale):
+    """A matrix per transport, a vector per axis and transport, an output per transport."""
 
-    def epilogue(efc_config, D, C):
-        D.store(efc_config.accum() + C.load(via=Transport.ASYNC_GMEM_LOAD))
+    def epilogue(efc_config, D, Aux, alpha, by_tma, by_async, by_sync, row, col, r_async, c_async):
+        value = efc_config.accum() * alpha
+        Aux.store(value, via=Transport.SYNC_GMEM_STORE)
+        value = value + by_tma.load() + by_async.load(via=Transport.ASYNC_GMEM_LOAD)
+        value = value + by_sync.load(via=Transport.SYNC_GMEM_LOAD)
+        value = value + r_async.remap_modes[0, :, :].load(via=Transport.ASYNC_GMEM_LOAD)
+        value = value + c_async.remap_modes[:, 0, :].load(via=Transport.ASYNC_GMEM_LOAD)
+        D.store(value + row.remap_modes[0, :, :].load() + col.remap_modes[:, 0, :].load())
 
-    c = torch.randint(-9, 9, (1, m, n), device="cuda").float()
-    return epilogue, [torch.zeros_like(c), c], lambda x: [x + c]
+    d, aux = (efc_cases._output(m, n, torch.bfloat16) for _ in range(2))
+    terms = [efc_cases._normal((m, n), seed) for seed in (21, 22, 23)]
+    terms[1] = terms[1].bfloat16()
+    terms += [efc_cases._normal(x, seed) for x, seed in ((m, 24), (n, 25), (m, 26), (n, 27))]
+    alpha = efc_cases._as_fp32(scale)
+    others = [*terms[:3], terms[3][:, None], terms[4], terms[5][:, None], terms[6]]
+
+    def reference(x):
+        value = x * alpha + sum(t.double() for t in others)
+        return value, (x * alpha).abs() + sum(t.double().abs() for t in others)
+
+    def check(p, e):
+        ref.check(aux, lambda x: (x * alpha, (x * alpha).abs()), p, e)
+        ref.check(d, reference, p, e)
+
+    return efc_cases.Case(epilogue, [d, aux, alpha, *terms], check)
 
 
-def main(module, name):
-    tile_m, tile_n = 128, 128
-    run = None
-    for m, n in [(1, 368), (tile_m - 1, 368), (tile_m + 1, 368), (tile_m, 400), (tile_m, 32)]:
-        generator = torch.Generator().manual_seed(1)
-        a, b = (torch.randint(-1, 2, (1, x, 32), generator=generator).double() for x in (m, n))
-        epilogue, arguments, expected = async_loads(m, n)
-        case = efc_cases.Case(epilogue, [guarded(x) for x in arguments], None)
-        operands = [ref.make_exact("fp8", x) for x in (a, b)]
+def _of_suite(name, *args):
+    return lambda m, n, scale: getattr(efc_cases, name)(m, n, *args, scale, 1.0)
+
+
+KERNELS = {
+    "every_load": every_load,
+    "reductions": _of_suite("reductions", torch.bfloat16),
+    "block_scaled": _of_suite("quantized_twice", "nvfp4"),
+}
+
+
+def main(module, name, fmt, kernel, tile_m, tile_n, cluster_m, guard=guarded):
+    tile_m, tile_n, cluster_m = int(tile_m), int(tile_n), int(cluster_m)
+    make_case = KERNELS[kernel]
+    run, long = None, 3 * tile_n - 32  # three tiles along N, the last one not complete
+    sizes = [(1, long), (tile_m // 2 + 1, long), (tile_m - 1, long), (tile_m + 1, long)]
+    for m, n in [*sizes, (tile_m, 32)]:
+        operands = [ref.make_operand(fmt, x, 160, seed) for x, seed in ((m, 1), (n, 2))]
+        product, bound = ref.matmul(*operands)
+        case = make_case(m, n, 1 / product.square().mean().sqrt().item())
+
+        def place(value):
+            return guard(value) if isinstance(value, torch.Tensor) else value
+
+        operands = [
+            dataclasses.replace(
+                x,
+                **{
+                    f.name: place(getattr(x, f.name))
+                    for f in dataclasses.fields(x)
+                    if f.name in ("data", "scales")
+                },
+            )
+            for x in operands
+        ]
+        placed = dataclasses.replace(case, arguments=[place(x) for x in case.arguments])
+        names = list(inspect.signature(case.epilogue).parameters)[1:]
+        tensors = dict(zip(names, placed.arguments))
+        tensors |= {
+            f"operand {x}.{part}": getattr(o, part)
+            for x, o in zip("AB", operands)
+            for part in ("data", "scales")
+        }
+        for tensor_name, x in tensors.items():
+            if isinstance(x, torch.Tensor) and guard is not guarded:
+                print("TENSOR", tensor_name, x.data_ptr(), x.nbytes, flush=True)
+        print("LAUNCH", m, n, flush=True)
         if run is None:
             gemm = getattr(importlib.import_module(module), name)(
                 acc_dtype=cutlass.Float32,
                 epi_dtype=cutlass.Float32,
-                use_2cta_instrs=False,
+                use_2cta_instrs=tile_m == 256,
                 mma_tiler_mn=(tile_m, tile_n),
-                cluster_shape_mn=(1, 1),
-                epilogue_function_configuration=epilogue,
+                cluster_shape_mn=(cluster_m, 1),
+                epilogue_function_configuration=case.epilogue,
             )
-            run = efc_cases.compile_gemm(gemm, *operands, case)
-        run(*operands, case)
-        for got, want in zip(case.arguments, expected((a @ b.mT).cuda())):
-            assert torch.equal(got.double(), want.double()), (m, n)
-        print("PASS", m, n, flush=True)
+            run = efc_cases.compile_gemm(gemm, *operands, placed)
+        run(*operands, placed)
+        for original, used in zip(case.arguments, placed.arguments):
+            if original is not used:
+                original.copy_(used)
+        case.check(product, bound)
+    print("PASS", flush=True)
 
 
 if __name__ == "__main__":
-    main(*sys.argv[1:])
+    if sys.argv[-1] == "--sanitizer":
+        main(*sys.argv[1:-1], guard=torch.clone)
+    else:
+        main(*sys.argv[1:])

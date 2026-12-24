@@ -572,7 +572,8 @@ data path differs:
   alike -- no separate cp.async pipeline is needed.  This is also
   what lets cp.async reads work under a 2-CTA MMA: the barrier stays
   CTA-local, so it never needs the cluster-scoped arrival that TMA
-  multicast relies on.
+  multicast relies on.  TMA skips what lies outside of the tensor in
+  hardware, `cp.async` does not: `copy_async` does it.
 
 ### Pipeline Stages
 

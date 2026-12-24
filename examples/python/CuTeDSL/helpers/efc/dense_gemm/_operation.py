@@ -52,17 +52,18 @@ import helpers.efc as common_efc
 from helpers.efc import log, trace_in_mlir
 
 
-def check_tma_strides(name, tensor, tile_modes=(0, 1)):
-    """Check that TMA can address every element of ``tensor``.
+def check_strides(name, tensor, tile_modes=(0, 1), transport="TMA", unit=16):
+    """Check that TMA, or cp.async with copies of ``unit`` bytes, can address every element
+    of ``tensor``.
 
     TMA moves runs of adjacent elements and takes the other strides in units of
     16 bytes, silently dropping the remainder, so any other layout would be read
-    or written at the wrong addresses.
+    or written at the wrong addresses.  cp.async needs aligned addresses.
 
     :param tile_modes: The modes of ``tensor`` that the output tile spans, so
         along which TMA can move runs.
     :raises ValueError: If the tensor is not contiguous along exactly one of
-        them, or its address or another stride is not a multiple of 16 bytes.
+        them, or its address or another stride is not a multiple of ``unit`` bytes.
     """
     shape, bits = tuple(tensor.shape), tensor.element_type.width
     contiguous = [mode for mode in tile_modes if tensor.stride[mode] == 1]
@@ -70,18 +71,18 @@ def check_tma_strides(name, tensor, tile_modes=(0, 1)):
     # contiguous, and it may be the wrong one.
     if not contiguous or len(contiguous) > 1 and max(shape[m] for m in contiguous) > 1:
         raise ValueError(
-            f"TMA needs tensor '{name}' to be contiguous along one mode of the tile, "
+            f"{transport} needs tensor '{name}' to be contiguous along one mode of the tile, "
             f"but its shape is {shape} and its strides are {tuple(tensor.stride)}."
         )
-    if tensor.data_ptr % 16 != 0:
+    if tensor.data_ptr % unit != 0:
         raise ValueError(
-            f"TMA needs tensor '{name}' to start at a multiple of 16 bytes."
+            f"{transport} needs tensor '{name}' to start at a multiple of {unit} bytes."
         )
     for mode, (extent, stride) in enumerate(zip(shape, tensor.stride)):
         # The stride of a mode of extent 1 is never used.
-        if mode != contiguous[0] and extent > 1 and stride * bits % 128 != 0:
+        if mode != contiguous[0] and extent > 1 and stride * bits % (8 * unit) != 0:
             raise ValueError(
-                f"TMA needs strides of a multiple of 16 bytes, but tensor '{name}' "
+                f"{transport} needs strides of a multiple of {unit} bytes, but tensor '{name}' "
                 f"of shape {shape} has one of {stride * bits / 8:g} bytes."
             )
 
