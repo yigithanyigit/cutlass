@@ -77,8 +77,17 @@ def _sigmoid_f32(xf):
 
     Shared by ``Configuration.sigmoid`` and ``Configuration.silu`` so the
     gated unit multiplies the unrounded float32 sigmoid.
+
+    The approximate reciprocal is right to one unit in the last place.  The exact one has a
+    branch per element, for exponents that a value of one or more does not have.  A sigmoid
+    below the smallest normal number, for ``x`` under -87.3, becomes zero.
     """
-    return 1.0 / (1.0 + cutlass.cute.exp(-xf))
+    frag = cutlass.cute.make_rmem_tensor(xf.shape, cutlass.Float32)
+    frag.store(1.0 + cutlass.cute.exp(-xf))
+    flat = cutlass.cute.group_modes(frag, 0, cutlass.cute.rank(frag))
+    for i in cutlass.range_constexpr(cutlass.cute.size(flat)):
+        flat[i] = cutlass.cute.arch.rcp_approx(flat[i])
+    return frag.load()
 
 
 class Configuration:

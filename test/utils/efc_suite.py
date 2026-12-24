@@ -846,6 +846,27 @@ def test_efc_activations(gpu, simple, name):
         run_and_check(gpu, simple, efc_cases.activation(name), (1543, 1056, 160), level=level)
 
 
+@pytest.mark.parametrize("name", ["sigmoid", "silu"])
+def test_efc_sigmoid_of_special_values(gpu, simple, name):
+    """Catches a reciprocal that turns an infinity or a tiny result into something else."""
+    special = [0.0, -0.0, 17.0, -17.0, 87.0, -87.0, 100.0, -100.0, torch.inf, -torch.inf, torch.nan]
+    values = torch.tensor(special * 3)[:32].cuda()
+
+    def epilogue(efc_config, D, bias):
+        value = efc_config.accum() * 0.0 + bias.remap_modes[:, 0, :].load()
+        D.store(getattr(efc_config, name)(value))
+
+    a, b = (ref.make_operand(simple, x, 32, seed=1) for x in (8, 32))
+    d = torch.empty(8, 32, device="cuda")
+    case = efc_cases.Case(epilogue, [d, values], None)
+    efc_cases.compile_gemm(make_gemm(gpu, simple, epilogue), a, b, case)(a, b, case)
+    x = values.double()
+    expected = torch.sigmoid(x) * (x if name == "silu" else 1)
+    torch.testing.assert_close(
+        d.double(), expected.expand(8, 32), rtol=2e-5, atol=2.0**-126 * 128, equal_nan=True
+    )
+
+
 def test_efc_refuses_adjacent_batches(gpu, simple):
     """Catches batches of 1x1 whose elements TMA would write 16 bytes apart."""
     a, b = (ref.make_exact(simple, torch.ones(2, 1, 128).double()) for _ in "ab")

@@ -1660,7 +1660,7 @@ activation functions, all phase-aware:
 | `relu(x)` | `max(0, x)` | `EFC.maximum(x, full_like(x, 0))` | `torch.nn.functional.relu(x)` |
 | `leaky_relu(x, s)` | `max(0,x) + s*min(0,x)` | `maximum + s*minimum` | `torch.nn.functional.leaky_relu(x, s)` |
 | `tanh(x)` | `tanh(x)` | `cutlass.cute.tanh(x)` | `torch.tanh(x)` |
-| `sigmoid(x)` | `1 / (1 + exp(-x))` | `1 / (1 + cute.exp(-x))` | `torch.sigmoid(x)` |
+| `sigmoid(x)` | `1 / (1 + exp(-x))` | `rcp_approx(1 + cute.exp(-x))` | `torch.sigmoid(x)` |
 | `silu(x)` | `x * sigmoid(x)` | `x * self.sigmoid(x)` | `torch.nn.functional.silu(x)` |
 | `hardswish(x)` | `x * min(max(x+3,0),6) / 6` | CuTe min/max ops | `torch.nn.functional.hardswish(x)` |
 | `gelu(x)` | `0.5x(1 + erf(x / sqrt(2)))` | `cute.math.erf` | `torch.nn.functional.gelu(x)` |
