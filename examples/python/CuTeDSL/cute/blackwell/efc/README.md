@@ -35,6 +35,9 @@ epilogues on Blackwell RTX.
 - **`scalar_reduction_dense_gemm.py`** -- `Tensor.reduce`:
   `sum_sq += sum(acc * acc)` folded across tiles and CTAs with atomics, on top
   of whatever the destination held before the launch
+- **`normalize_rotate_dense_gemm.py`** -- An FP8 GEMM with queries, keys and values
+  side by side, on B200 and B300: scales, the normalization of each head and the
+  rotary embedding in the epilogue
 - **`nvfp4_dense_gemm.py`** -- Two NVFP4 GEMMs in a row, on B200, B300 and RTX
   PRO 6000: the first epilogue writes NVFP4 with block scales that it computes, and
   the second GEMM reads that output
