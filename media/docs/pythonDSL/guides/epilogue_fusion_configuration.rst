@@ -416,8 +416,9 @@ Constraints
   sides of at most 4.
 - The Blackwell RTX operations take the 16-bit and 8-bit floating-point types
   and ``Float4E2M1FN``, one for both operands, contiguous along K, and accumulate
-  in ``Float32``. The MMA tiler is (128, 128), with one-CTA instructions and no
-  cluster.
+  in ``Float32``. The MMA tiler is (128, 128) or (128, 64), with one-CTA
+  instructions and no cluster. Take (128, 64) when the output has fewer tiles of
+  (128, 128) than the GPU has SMs: more SMs work. Otherwise it is slower.
 - ``accum_split(n)`` needs an output N that is a multiple of ``n``, and splits a
   value once. Where several lanes hold one part (an MMA tiler M of 64 per CTA),
   that part cannot be reduced.

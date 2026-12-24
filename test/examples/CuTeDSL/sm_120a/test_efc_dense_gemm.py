@@ -27,13 +27,16 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 import dataclasses
+import types
 
 import pytest
 import torch
 
 import cutlass
 import efc_cases
+import efc_memcheck
 import efc_reference as ref
+import efc_suite
 from cutlass.cute.runtime import from_dlpack
 from efc_suite import *  # noqa: F403 -- the suite's tests run in this module
 from efc_suite import make_gemm
@@ -46,12 +49,32 @@ OPERATIONS = {
     "nvfp4": DenseGemmEFCBlockScaledSm120,
 }
 BASE_TILE = ((128, 128), False, (1, 1))
-TILES = []
+TILES = [((128, 64), False, (1, 1))]
+HALF_TILE = types.SimpleNamespace(OPERATIONS=OPERATIONS, BASE_TILE=TILES[0], TILES=[])
+
+
+@pytest.mark.parametrize("operands", OPERATIONS)
+def test_efc_half_tile(operands):
+    """Catches a race that changes some launches with K inside a tile, and scale factors that
+    are wrong at the ends of their range.  ``test_efc_tiles`` checks this tile at every size."""
+    efc_suite.test_efc_repeats(HALF_TILE, operands, "residual")
+    for dtype in (torch.float32, torch.float8_e4m3fn):
+        efc_suite.test_efc_extreme_values(HALF_TILE, operands, "residual", dtype)
+
+
+@pytest.mark.parametrize("kernel", efc_memcheck.KERNELS)
+def test_efc_half_tile_stays_inside_tensors(kernel):
+    efc_suite.test_efc_stays_inside_tensors(HALF_TILE, kernel)
 
 
 @pytest.mark.parametrize(
     "refused",
-    [((256, 128), False, (1, 1)), ((128, 128), True, (1, 1)), ((128, 128), False, (2, 1))],
+    [
+        ((256, 128), False, (1, 1)),
+        ((64, 128), False, (1, 1)),
+        ((128, 128), True, (1, 1)),
+        ((128, 128), False, (2, 1)),
+    ],
 )
 def test_efc_refuses_shapes_of_other_gpus(gpu, refused):
     """Catches a tile, a two-CTA MMA or a cluster that the kernel would ignore."""

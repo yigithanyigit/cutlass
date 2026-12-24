@@ -2146,8 +2146,7 @@ NVFP4) in `dense_gemm/sm120/_operation.py` run the same epilogues as their SM100
 counterparts on GPUs without `tcgen05` and TMEM.  They inherit the framework, the
 epilogue of one subtile and the epilogue load warp, and share one main loop
 (`_PingpongMixin`): warps multiply (`mma.sync`) into registers.  The classes differ in
-the MMA instruction and in the scale-factor operands.  The MMA tile is 128x128, the CTA
-works alone, the accumulator is fp32, and A and B have one dtype and are contiguous
+the MMA instruction and in the scale-factor operands.  The CTA works alone, the accumulator is fp32, and A and B have one dtype and are contiguous
 along K.
 
 Two groups of four warps take turns.  Group 0 computes the CTA's tiles 0, 2, ...
@@ -2172,6 +2171,11 @@ section 5.
 
 Each group has its own named barrier, because one can zero scale slots while the
 other runs its epilogue.
+
+**Tiles.**  128x128, or 128x64 for outputs with fewer 128x128 tiles than the GPU has SMs.  All thread
+and register layouts follow from the tile.  B's scale factors come in blocks of 128 columns, in
+which the columns 0 to 63 and 64 to 127 alternate every 8 bytes: a 128x64 tile loads the whole
+block with TMA (tile `n // 2`) and reads its half (`_load_k_block`).
 
 ---
 

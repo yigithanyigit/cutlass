@@ -59,6 +59,7 @@ from helpers.static_persistent_tile_scheduler import (
     StaticPersistentTileScheduler,
 )
 
+from ..._block_scales import SCALE_ATOM_ROWS, SCALE_ATOM_SCALES
 from ..sm100 import DenseGemmEFC, DenseGemmEFCBlockScaled
 
 _NUM_GROUPS = 2
@@ -67,6 +68,9 @@ _THREADS_PER_GROUP = 32 * _WARPS_PER_GROUP
 # Registers per thread of the loading and of the multiplying warps.
 _LOAD_REGISTERS = 40
 _MMA_REGISTERS = 232
+# M and N of the MMA tile.  Tiles of half the size keep more SMs busy when a GEMM has fewer
+# tiles than the GPU has SMs.
+_TILERS = ((128, 128), (128, 64))
 # The epilogue's unit of work, as C++ EVT chooses it for warp-level MMAs.
 _EPI_TILE = (64, 32)
 
@@ -124,8 +128,10 @@ class _PingpongMixin:
     def _check_tiler_and_cluster(self, mma_tiler_mn):
         if self.use_2cta_instrs or tuple(self.cluster_shape_mn) != (1, 1):
             raise ValueError("SM120 has no two-CTA MMA and no clusters.")
-        if tuple(mma_tiler_mn) != (128, 128):
-            raise ValueError(f"The SM120 MMA tiler is (128, 128); got {mma_tiler_mn}.")
+        if tuple(mma_tiler_mn) not in _TILERS:
+            raise ValueError(
+                f"The SM120 MMA tiler is one of {_TILERS}; got {mma_tiler_mn}."
+            )
 
     def check_valid_dtypes(self, a_dtype, b_dtype):
         """See the base class; the warp-level MMA has one operand dtype of at most
@@ -174,6 +180,26 @@ class _PingpongMixin:
         self.ab_smem_layouts = self._make_ab_smem_layouts(self.num_ab_stage)
         self.efc.jit.smem_layout()
 
+    @property
+    def _tiles_per_scale_block(self):
+        """The tiles along N that share an indivisible block of B's scale factors, which has
+        128 columns.  Each of them loads the whole block."""
+        return max(1, SCALE_ATOM_ROWS // self.mma_tiler[1])
+
+    def _load_tiles(self):
+        """The ``(MN, K)`` tile that TMA loads of A, B and their scale factors."""
+        tile_m, tile_n, tile_k = self.mma_tiler
+        scale_n = tile_n * self._tiles_per_scale_block
+        return tuple((mn, tile_k) for mn in (tile_m, tile_n, tile_m, scale_n))
+
+    def _make_sfb_layout(self, tile_n, num_stages):
+        return blockscaled_utils.sm120_make_smem_layout_sfb(
+            self._tiled_mma,
+            (self.mma_tiler[0], tile_n, self.mma_tiler[2]),
+            self.sf_vec_size,
+            num_stages,
+        )
+
     def _make_ab_smem_layouts(self, num_stages):
         """The staged ``(MN, K, STAGE)`` SMEM layout of each operand."""
         tile_m, tile_n, tile_k = self.mma_tiler
@@ -194,9 +220,7 @@ class _PingpongMixin:
             blockscaled_utils.sm120_make_smem_layout_sfa(
                 self._tiled_mma, self.mma_tiler, self.sf_vec_size, num_stages
             ),
-            blockscaled_utils.sm120_make_smem_layout_sfb(
-                self._tiled_mma, self.mma_tiler, self.sf_vec_size, num_stages
-            ),
+            self._make_sfb_layout(self._load_tiles()[3][0], num_stages),
         )
 
     def _operand_dtypes(self):
@@ -213,15 +237,16 @@ class _PingpongMixin:
     def _create_mainloop_arguments(self, a, b, sfa, sfb):
         """The tiled MMA, then a TMA atom, tensor and staged SMEM layout for each
         operand.  ``sfa`` and ``sfb`` are None without scale factors."""
-        tile_m, tile_n, tile_k = self.mma_tiler
         tma_atoms, tma_tensors = [], []
         operands = (a, b, sfa, sfb) if self.has_scale_factors else (a, b)
-        for i, (operand, layout) in enumerate(zip(operands, self.ab_smem_layouts)):
+        for i, (operand, layout, tile) in enumerate(
+            zip(operands, self.ab_smem_layouts, self._load_tiles())
+        ):
             tma_atom, tma_tensor = cpasync.make_tiled_tma_atom(
                 cpasync.CopyBulkTensorTileG2SOp(),
                 operand,
                 cute.slice_(layout, (None, None, 0)),
-                (tile_m if i % 2 == 0 else tile_n, tile_k),
+                tile,
                 internal_type=cutlass.Int16 if i >= 2 else None,
             )
             tma_atoms.append(tma_atom)
@@ -241,11 +266,11 @@ class _PingpongMixin:
         """The SMEM and GMEM sides of the TMA load of each operand:
         ``((ATOM_V, REST_V), STAGE)`` and
         ``((ATOM_V, REST_V), loopMN, loopK, loopL)``."""
-        tile_m, tile_n, tile_k = self.mma_tiler
         views = []
         for i in range(len(tma_atoms)):
-            tiler = (tile_m if i % 2 == 0 else tile_n, tile_k)
-            tiles = cute.local_tile(tma_tensors[i], tiler, (None, None, None))
+            tiles = cute.local_tile(
+                tma_tensors[i], self._load_tiles()[i], (None, None, None)
+            )
             tSG_s, tSG_g = cpasync.tma_partition(
                 tma_atoms[i],
                 0,
@@ -278,6 +303,9 @@ class _PingpongMixin:
             ),
         ]
         if self.has_scale_factors:
+            # The columns of the first tile in a block of B's scale factors.
+            sfb_layout = self._make_sfb_layout(self.mma_tiler[1], self.num_ab_stage)
+            smem = (*smem[:3], cute.make_tensor(smem[3].iterator, sfb_layout))
             copy_sf = cute.make_copy_atom(cute.nvgpu.CopyUniversalOp(), self.sf_dtype)
             perm_m, perm_n, perm_k = map(cute.size, tiled_mma.permutation_mnk)
             copies += [
@@ -308,9 +336,14 @@ class _PingpongMixin:
             operands.append((tiled_copy, source, destination))
         return operands, registers
 
-    def _load_k_block(self, operands, stage, k_block):
+    def _load_k_block(self, operands, stage, k_block, tile_index_n):
         """Load one K block of each operand from SMEM to registers."""
-        for tiled_copy, source, destination in operands:
+        for i, (tiled_copy, source, destination) in enumerate(operands):
+            if i == 3 and self._tiles_per_scale_block > 1:
+                # Four scales of columns 0 to 31 are followed by those of columns 32 to 63.
+                position = tile_index_n % self._tiles_per_scale_block
+                offset = position * (self.mma_tiler[1] // 32 * SCALE_ATOM_SCALES)
+                source = cute.make_tensor(source.iterator + offset, source.layout)
             cute.copy(
                 tiled_copy,
                 source[(None, None, k_block, stage)],
@@ -492,6 +525,10 @@ class _PingpongMixin:
                     for i in cutlass.range_constexpr(len(tma_atoms)):
                         smem_view, gmem_view = tma_views[i]
                         coord_mn = coord_m if i % 2 == 0 else coord_n
+                        if cutlass.const_expr(
+                            i == 3 and self._tiles_per_scale_block > 1
+                        ):
+                            coord_mn = coord_n // self._tiles_per_scale_block
                         cute.copy(
                             tma_atoms[i],
                             gmem_view[(None, coord_mn, k_tile, coord_l)],
@@ -578,7 +615,7 @@ class _PingpongMixin:
                     smem[2:],
                     group_barrier,
                 )
-                self._load_k_block(operands, ab_state.index, 0)
+                self._load_k_block(operands, ab_state.index, 0, tile_coord_mnl[1])
                 for k_tile in cutlass.range(0, k_tile_cnt - 1, 1, unroll=1):
                     for k_block in cutlass.range_constexpr(num_k_blocks):
                         if k_block == num_k_blocks - 1:
@@ -595,7 +632,10 @@ class _PingpongMixin:
                                 group_barrier,
                             )
                         self._load_k_block(
-                            operands, ab_state.index, (k_block + 1) % num_k_blocks
+                            operands,
+                            ab_state.index,
+                            (k_block + 1) % num_k_blocks,
+                            tile_coord_mnl[1],
                         )
                         self._multiply(tiled_mma, accumulators, registers, k_block)
                 for k_block in cutlass.range_constexpr(num_k_blocks):
@@ -604,7 +644,9 @@ class _PingpongMixin:
                         ab_pipeline.consumer_release(ab_state)
                         ab_state.advance()
                     else:
-                        self._load_k_block(operands, ab_state.index, k_block + 1)
+                        self._load_k_block(
+                            operands, ab_state.index, k_block + 1, tile_coord_mnl[1]
+                        )
                     self._multiply(tiled_mma, accumulators, registers, k_block)
                 ab_state.advance(k_tile_cnt)
 
@@ -652,7 +694,7 @@ class DenseGemmEFCSm120(_PingpongMixin, DenseGemmEFC):
     """SM120 dense GEMM with EFC epilogue fusion, for BF16, F16 and FP8 operands.
 
     Same interface as ``DenseGemmEFC``.  There is no two-CTA MMA, the cluster is one
-    CTA, the MMA tiler is (128, 128), the accumulator is fp32, and A and B have one
+    CTA, the MMA tiler is (128, 128) or (128, 64), the accumulator is fp32, and A and B have one
     dtype and are contiguous along K.
     """
 
