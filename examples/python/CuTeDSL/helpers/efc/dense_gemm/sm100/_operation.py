@@ -2023,6 +2023,12 @@ class DenseGemmEFC:
             mainloop_sf_parameters,
         )
 
+    @staticmethod
+    def make_operand_fragments(tiled_mma, sA, sB):
+        """The descriptors of A and B in SMEM that ``issue_k_tile_gemm`` takes, for every
+        K block of a stage.  Override point for subclasses that cut K otherwise."""
+        return tiled_mma.make_fragment_A(sA), tiled_mma.make_fragment_B(sB)
+
     def issue_k_tile_gemm(
         self, tiled_mma, tCtAcc, tCrA_blk, tCrB_blk, k_tile, sf_views=None
     ):
@@ -2884,11 +2890,9 @@ class DenseGemmEFC:
         #
         # Partition shared/tensor memory tensor for TiledMMA_A/B/C/D
         #
-        # (MMA, MMA_M, MMA_K, STAGE)
-        tCrA = tiled_mma.make_fragment_A(sA)
+        # (MMA, MMA_M, MMA_K, STAGE), (MMA, MMA_N, MMA_K, STAGE)
+        tCrA, tCrB = self.make_operand_fragments(tiled_mma, sA, sB)
         log(f"{tCrA = !s}")
-        # (MMA, MMA_N, MMA_K, STAGE)
-        tCrB = tiled_mma.make_fragment_B(sB)
         log(f"{tCrB = !s}")
         # (MMA, MMA_M, MMA_N)
         acc_shape = tiled_mma.partition_shape_C(self.mma_tiler[:2])

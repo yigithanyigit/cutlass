@@ -2045,6 +2045,25 @@ rows, two 32-bit columns.  Any other tile N is rejected at trace time.
 | `_create_tiled_mma` | `utils.sm100.make_blockscaled_trivial_tiled_mma` (instruction K=32 for fp8, 64 for fp4) | `utils.sm107...` (K=64, Bkeep-Breuse M-permutation) |
 | `_create_tiled_mma_sfb` | CTA-group-ONE tiled MMA with N rounded up to 128 | same, K=64 |
 | `issue_k_tile_gemm` | `[data, scale]` operand pairs per K block | keep/reuse halves with per-half A/SFA, one shared B/SFB slice |
+| `make_operand_fragments` | one descriptor per K block of the instruction | same |
+
+### Blackwell Ultra (SM103)
+
+SM103 (B300) runs the SM100 kernels as they are.  It also has an fp4 instruction with
+K=96 that takes as long as the K=64 one.  `DenseGemmEFCBlockScaledSm103` cuts the 256
+elements of a K tile as 96 + 96 + 64:
+
+```text
+K element      0         96        192       256
+instruction    | K = 96  | K = 96  | K = 64  |
+scale factor   0         6         12        16      (4 per TMEM atom)
+```
+
+Three instructions replace four, and none reads two A/B stages, so the load warp, the
+pipelines, the padding of scales past K and the TMEM layout do not change.  The best cut,
+eight instructions for three stages, would let two of them span stages.  The gain
+is not the 25% that the count suggests: under load a B300 runs at its power limit, and the
+clock follows the energy of the work.
 
 ---
 
@@ -2152,6 +2171,7 @@ and example files under
 | `dense_gemm/sm100/_helpers.py` | sm100 copy/partition helpers (TMEM, SMEM-load, GMEM TMA-store) |
 | `dense_gemm/sm100/_blockscaled.py` | `DenseGemmEFCBlockScaled`: the block-scaled (MX) operation on the base's scale-factor machinery (section 16) |
 | `_block_scales.py` | Scales and codes of NVFP4 and MXFP8 outputs (section 18) |
+| `dense_gemm/sm103/_operation.py` | Blackwell Ultra `DenseGemmEFCBlockScaledSm103`: the K=96 instruction for NVFP4 (section 16) |
 | `dense_gemm/sm120/_operation.py` | Blackwell RTX `DenseGemmEFCSm120` and `DenseGemmEFCBlockScaledSm120`: warp-level MMAs, two warp groups in turns (section 17) |
 | `dense_gemm/sm107/_operation.py` | Rubin `DenseGemmEFCSm107` and `DenseGemmEFCBlockScaledSm107`: K=64 MMA builders, Bkeep-Breuse issue loops, shared `_Sm107K64Mixin` |
 

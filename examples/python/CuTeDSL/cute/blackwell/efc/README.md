@@ -17,7 +17,8 @@ straight between global memory and registers, or a `cp.async` load staged
 through shared memory. The examples instantiate
 `DenseGemmEFC` from `helpers.efc.dense_gemm.sm100`; each
 `helpers.efc.dense_gemm.<arch>` subpackage also provides a block-scaled
-(MXFP8, NVFP4) operation, and `helpers.efc.dense_gemm.sm120` runs the same
+(MXFP8, NVFP4) operation: `sm103` has a faster NVFP4 one for Blackwell Ultra
+(B300), which runs all the `sm100` operations too, and `sm120` runs the same
 epilogues on Blackwell RTX.
 
 - **`custom_epilogue_dense_gemm.py`** -- Two read tensors, two written tensors
@@ -34,8 +35,8 @@ epilogues on Blackwell RTX.
 - **`scalar_reduction_dense_gemm.py`** -- `Tensor.reduce`:
   `sum_sq += sum(acc * acc)` folded across tiles and CTAs with atomics, on top
   of whatever the destination held before the launch
-- **`nvfp4_dense_gemm.py`** -- Two NVFP4 GEMMs in a row, on B200 and on RTX PRO
-  6000: the first epilogue writes NVFP4 with block scales that it computes, and
+- **`nvfp4_dense_gemm.py`** -- Two NVFP4 GEMMs in a row, on B200, B300 and RTX
+  PRO 6000: the first epilogue writes NVFP4 with block scales that it computes, and
   the second GEMM reads that output
 - **`synthetic_custom_epilogue_dense_gemm.py`** -- Stress test generating an
   epilogue over a configurable number of read and written tensors with

@@ -62,6 +62,10 @@ One subpackage per architecture provides the operations:
    * - ``helpers.efc.dense_gemm.sm100`` (Blackwell)
      - ``DenseGemmEFC``
      - ``DenseGemmEFCBlockScaled`` (MXFP8, NVFP4)
+   * - ``helpers.efc.dense_gemm.sm103`` (Blackwell Ultra)
+     - the ``sm100`` one
+     - ``DenseGemmEFCBlockScaledSm103`` (MXFP8, and NVFP4 with the faster
+       Blackwell Ultra instruction); the ``sm100`` one runs too
    * - ``helpers.efc.dense_gemm.sm120`` (Blackwell RTX)
      - ``DenseGemmEFCSm120``
      - ``DenseGemmEFCBlockScaledSm120`` (MXFP8, NVFP4)
@@ -376,8 +380,8 @@ each with a CPU reference check:
 - `scalar_reduction_dense_gemm.py <https://github.com/NVIDIA/cutlass/tree/main/examples/python/CuTeDSL/cute/blackwell/efc/scalar_reduction_dense_gemm.py>`__:
   a sum of squares folded across all tiles with ``reduce``.
 - `nvfp4_dense_gemm.py <https://github.com/NVIDIA/cutlass/tree/main/examples/python/CuTeDSL/cute/blackwell/efc/nvfp4_dense_gemm.py>`__:
-  two NVFP4 GEMMs in a row on B200 or Blackwell RTX, the first one with an NVFP4
-  output.
+  two NVFP4 GEMMs in a row on B200, B300 or Blackwell RTX, the first one with an
+  NVFP4 output.
 - `synthetic_custom_epilogue_dense_gemm.py <https://github.com/NVIDIA/cutlass/tree/main/examples/python/CuTeDSL/cute/blackwell/efc/synthetic_custom_epilogue_dense_gemm.py>`__:
   an epilogue generated over a configurable number of tensors with
   ``create_named_epilogue``.

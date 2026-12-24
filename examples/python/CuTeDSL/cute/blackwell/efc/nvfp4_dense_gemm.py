@@ -28,7 +28,7 @@
 
 """Two NVFP4 GEMMs in a row, the first one with an NVFP4 output that its epilogue makes.
 
-The same epilogues run on a Blackwell data center GPU (B200) and on Blackwell RTX
+The same epilogues run on Blackwell data center GPUs (B200, B300) and on Blackwell RTX
 (RTX PRO 6000).  The second GEMM multiplies the first one's output by the identity, so
 its BF16 output is the first output decoded, which is compared with PyTorch.
 
@@ -65,9 +65,12 @@ def decode(efc_config, D, norm):
 
 
 def make_gemm(epilogue):
-    """The NVFP4 operation of this GPU, with one configuration that both kinds take."""
-    if torch.cuda.get_device_capability()[0] == 12:
+    """The NVFP4 operation of this GPU, with one configuration that all of them take."""
+    capability = torch.cuda.get_device_capability()
+    if capability[0] == 12:
         from helpers.efc.dense_gemm.sm120 import DenseGemmEFCBlockScaledSm120 as Gemm
+    elif capability == (10, 3):
+        from helpers.efc.dense_gemm.sm103 import DenseGemmEFCBlockScaledSm103 as Gemm
     else:
         from helpers.efc.dense_gemm.sm100 import DenseGemmEFCBlockScaled as Gemm
     return Gemm(
