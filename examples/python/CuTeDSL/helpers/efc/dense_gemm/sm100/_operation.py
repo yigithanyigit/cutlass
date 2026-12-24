@@ -98,7 +98,7 @@ Base Tensor Dimensions:
 
 Block-Scaled (MX) Operands:
 - ``DenseGemmEFCBlockScaled`` (``_blockscaled.py``) turns on ``has_scale_factors``:
-  A/B are fp8 and each comes with an E8M0 scale-factor tensor (SFA for A, SFB
+  A/B are fp8 or fp4 and each comes with a scale-factor tensor (SFA for A, SFB
   for B; one scale per ``sf_vec_size`` K elements) in the tcgen05 scale-factor
   atom layout (``blockscaled_utils.tile_atom_to_shape_SF``).  The TMA warp
   stages SFA/SFB with A/B on the same pipeline stage and barrier, the MMA warp
@@ -116,7 +116,7 @@ Common Constraints:
 * A/B tensors must have the same data type
 * MMA tiler M must be 64/128 (use_2cta_instrs=False) or 128/256 (use_2cta_instrs=True)
 * MMA tiler N must be 32-256, step 32
-* Block-scaled operations (``_blockscaled.py``) narrow this: fp8 A/B only, tiler
+* Block-scaled operations (``_blockscaled.py``) narrow this: fp8 or fp4 A/B, tiler
   M = the instruction M (2x under Rubin Bkeep-Breuse), tile N in {64, 128, 192, 256}
 * Cluster shape M/N must be positive and power of 2, total cluster size <= 16
 * Cluster shape M must be multiple of 2 if use_2cta_instrs=True
@@ -1551,7 +1551,7 @@ class DenseGemmEFC:
 
         self.occupancy = 1
         # Block-scaled (MX) mainloop support.  When an arch subclass turns
-        # this on it must also provide ``sf_vec_size`` and an SF-aware
+        # this on it must also set ``sf_vec_size`` per call and provide an SF-aware
         # ``_create_tiled_mma`` / ``_create_tiled_mma_sfb``; every SF code
         # path below is const_expr-pruned when the flag is off.
         self.has_scale_factors = False
@@ -2795,11 +2795,12 @@ class DenseGemmEFC:
                 tCtSFB = cute.make_tensor(sfb_tmem_ptr, tCtSFB_layout)
                 sfa_s2t_bundle = self._mainloop_s2t_copy_and_partition(sSFA, tCtSFA)
                 sfb_s2t_bundle = self._mainloop_s2t_copy_and_partition(sSFB, tCtSFB)
-                # Scale slots past K when K is not a tile multiple: the
+                # Scale slots past K when K ends inside a scale atom: the
                 # last K tile zeroes them in SMEM (_zero_sf_padding_stage).
+                # TMA zero-fills the atoms past the last one.
                 sf_k_rem = cute.size(mA_mkl, mode=[1]) % self.mma_tiler[2]
                 sf_valid_slots = cute.ceil_div(sf_k_rem, self.sf_vec_size)
-                has_sf_k_pad = sf_k_rem != 0
+                has_sf_k_pad = sf_valid_slots % 4 != 0
 
             #
             # Persistent tile scheduling loop

@@ -1881,7 +1881,7 @@ Accumulator type compatibility:
 - Cluster shape M/N: positive, power of 2, product <= 16
 - Cluster shape M: must be multiple of 2 when `use_2cta_instrs=True`
 - Contiguous dimension must be 16-byte aligned
-- Block-scaled operations (section 16) narrow the menu: fp8 A/B with E8M0
+- Block-scaled operations (section 16) narrow the menu: fp8 A/B with E8M0 or fp4 A/B with E4M3
   scales, `Float32` accumulator, MMA tiler M = the block-scaled instruction M
   (Rubin Bkeep-Breuse doubles it), tile N in `{64, 128, 192, 256}`
 
@@ -1937,10 +1937,13 @@ Only emits `cute.printf` calls when `CUTE_DSL_EFC_LOG_LEVEL=DEBUG`.
 ## 16. Block-Scaled (MX) Operands
 
 `DenseGemmEFCBlockScaled` (`dense_gemm/sm100/_blockscaled.py`) is `DenseGemmEFC`
-with the block-scaled `tcgen05` MMA: fp8 A/B are dequantized inside the tensor
-core by E8M0 scale factors, one per 32 K elements (MXF8, OCP MXFP8).
+with the block-scaled `tcgen05` MMA: A/B are dequantized inside the tensor core
+by scale factors.  The operands' dtype selects the format: fp8 with one E8M0
+scale per 32 K elements (OCP MXFP8), or fp4 with one E4M3 scale per 16 K
+elements (NVFP4).  NVFP4's per-tensor global scales are ordinary scalars of the
+epilogue.
 `DenseGemmEFCBlockScaledSm107` (`dense_gemm/sm107/_operation.py`) is the Rubin
-delta: the K=64 instruction and Bkeep-Breuse, shared with the dense Rubin
+delta (MXFP8 only): the K=64 instruction and Bkeep-Breuse, shared with the dense Rubin
 operation through `_Sm107K64Mixin`.  The scale factors are mainloop inputs and
 the epilogue sees the dequantized accumulator, so everything in sections 2
 through 11 applies unchanged.
@@ -1952,7 +1955,7 @@ atom-reordered buffer order that `create_scale_factor_tensor` produces.  The
 `(MN, K, L)`-indexable canonical view (`blockscaled_utils.tile_atom_to_shape_SF`)
 is built in-region from A's / B's shape, since its nested layout cannot cross
 the dlpack boundary.  `compile` checks each buffer against the canonical
-atom-padded element count of its operand (`check_valid_scale_factor_sizes`):
+atom-padded element count of its operand (`check_valid_scale_factors`):
 the kernel's TMA reads that whole extent, so a short buffer would otherwise be
 read out of bounds silently.
 
@@ -1996,7 +1999,7 @@ rows, two 32-bit columns.  Any other tile N is rejected at trace time.
 
 | Hook | SM100 (`_blockscaled.py`) | Rubin (`sm107/_operation.py`) |
 |------|---------------------------|-------------------------------|
-| `_create_tiled_mma` | `utils.sm100.make_blockscaled_trivial_tiled_mma` (fp8 instruction K=32) | `utils.sm107...` (K=64, Bkeep-Breuse M-permutation) |
+| `_create_tiled_mma` | `utils.sm100.make_blockscaled_trivial_tiled_mma` (instruction K=32 for fp8, 64 for fp4) | `utils.sm107...` (K=64, Bkeep-Breuse M-permutation) |
 | `_create_tiled_mma_sfb` | CTA-group-ONE tiled MMA with N rounded up to 128 | same, K=64 |
 | `issue_k_tile_gemm` | `[data, scale]` operand pairs per K block | keep/reuse halves with per-half A/SFA, one shared B/SFB slice |
 

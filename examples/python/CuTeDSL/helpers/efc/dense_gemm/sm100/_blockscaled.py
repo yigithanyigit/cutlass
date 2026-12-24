@@ -30,8 +30,8 @@
 """Block-scaled (MX) dense GEMM EFC operation for SM100 (Blackwell).
 
 ``DenseGemmEFCBlockScaled`` is ``DenseGemmEFC`` with the block-scaled
-``tcgen05`` MMA: the fp8 A/B operands are dequantized inside the tensor
-core by E8M0 scale factors, one per ``sf_vec_size`` (32) K elements.  The
+``tcgen05`` MMA: the A/B operands are dequantized inside the tensor core by
+scale factors, one per ``sf_vec_size`` K elements (``_SCALE_FORMATS``).  The
 scale factors are consumed only by the mainloop's MMAs, which apply them
 while accumulating; they are staged GMEM->SMEM->TMEM alongside A/B by the
 base class's ``has_scale_factors`` machinery, and the epilogue sees the
@@ -39,10 +39,12 @@ dequantized accumulator, so the EFC epilogue surface is identical to the
 parent's.  Architecture subclasses swap the MMA builder (Rubin: the K=64
 instruction plus Bkeep-Breuse); everything else is shared here.
 
-Scope: fp8 x fp8 quantized operands (MXF8, f32 accumulator).  The scale
+Scope: fp8 x fp8 (MXFP8) and fp4 x fp4 (NVFP4) operands, f32 accumulator.
+NVFP4's global scales are ordinary scalars of the epilogue.  The scale
 factors follow the fixed tcgen05 scale-factor atom
 (``blockscaled_utils.BlockScaledBasicChunk``): 128 rows of M for SFA, or of
-N for SFB, by 4 scale factors along K (one 128-element K tile).  Every legal
+N for SFB, by 4 scale factors along K: the 128-element K tile of fp8, or a
+quarter of the 256-element K tile of fp4.  Every legal
 tiler M (the instruction M, or twice it under Rubin Bkeep-Breuse) is a
 multiple of 128, so SFA always covers whole atoms.  Tile N is 64, 128, 192
 or 256: at 128 and 256 the SFB tile is whole atoms too; at 64 and 192 two
@@ -66,7 +68,14 @@ from helpers.efc import log
 
 from ._operation import DenseGemmEFC
 
-_FP8_DTYPES = (cutlass.Float8E4M3FN, cutlass.Float8E5M2)
+# A/B dtype: (scale-factor dtype, K elements per scale factor)
+_MXFP8 = (cutlass.Float8E8M0FNU, 32)
+_NVFP4 = (cutlass.Float8E4M3FN, 16)
+_SCALE_FORMATS = {
+    cutlass.Float8E4M3FN: _MXFP8,
+    cutlass.Float8E5M2: _MXFP8,
+    cutlass.Float4E2M1FN: _NVFP4,
+}
 
 # Block-scaled MMA instruction M per CTA mode: 128 single-CTA, 256 two-CTA.
 _BLOCKSCALED_INST_M = {False: 128, True: 256}  # keyed by use_2cta_instrs
@@ -82,15 +91,13 @@ class DenseGemmEFCBlockScaled(DenseGemmEFC):
     """SM100 block-scaled (MX) dense GEMM with EFC epilogue fusion.
 
     Same constructor as ``DenseGemmEFC``; ``__call__``/``compile`` take the
-    SFA/SFB tensors after A/B.  The MMA instruction K is the arch's
-    block-scaled fp8 K (32 on SM100), and tile K follows it automatically.
+    SFA/SFB tensors after A/B.  The operands' dtype selects MXFP8 or NVFP4,
+    and with it the instruction K (32 or 64) and tile K (four times that).
     """
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self.has_scale_factors = True
-        # MXF8: one E8M0 scale per 32 K elements.
-        self.sf_vec_size = 32
 
     @cute.jit
     def __call__(
@@ -105,8 +112,8 @@ class DenseGemmEFCBlockScaled(DenseGemmEFC):
     ):
         """Execute the block-scaled GEMM (see ``DenseGemmEFC.__call__``).
 
-        :param sfa: A's scale factors -- one E8M0 per 32 K elements of A --
-            in the atom-reordered buffer order produced by
+        :param sfa: A's scale factors -- one per 32 (MXFP8) or 16 (NVFP4) K
+            elements of A -- in the atom-reordered buffer order produced by
             ``create_scale_factor_tensor``.  The (M, K, L)-indexable
             canonical view (``blockscaled_utils.tile_atom_to_shape_SF``)
             is constructed here from ``a``'s shape, as its nested layout
@@ -115,6 +122,7 @@ class DenseGemmEFCBlockScaled(DenseGemmEFC):
         :param sfb: B's scale factors, same contract keyed by ``b``.
         :type sfb: cute.Tensor
         """
+        self.sf_vec_size = self._scale_format(a.element_type, b.element_type)[1]
         sfa_view = cute.make_tensor(
             sfa.iterator,
             blockscaled_utils.tile_atom_to_shape_SF(a.shape, self.sf_vec_size),
@@ -158,22 +166,32 @@ class DenseGemmEFCBlockScaled(DenseGemmEFC):
         )
 
     def check_arguments(self, a, b, sfa, sfb, *arguments):
-        """See ``DenseGemmEFC.check_arguments``; also checks the scale buffers."""
-        self.check_valid_scale_factor_sizes(a, b, sfa, sfb)
+        """See ``DenseGemmEFC.check_arguments``; also checks the scale factors."""
+        self.check_valid_scale_factors(a, b, sfa, sfb)
         super().check_arguments(a, b, *arguments)
+
+    @staticmethod
+    def _scale_format(a_dtype, b_dtype):
+        """The scale-factor dtype and vector size that A and B share."""
+        scale_format = _SCALE_FORMATS.get(a_dtype)
+        if scale_format is None or scale_format is not _SCALE_FORMATS.get(b_dtype):
+            raise ValueError(
+                f"Block-scaled EFC needs fp8 A and B (MXFP8) or fp4 A and B "
+                f"(NVFP4); got {a_dtype} / {b_dtype}"
+            )
+        return scale_format
 
     def check_valid_dtypes(
         self,
         a_dtype: type[cutlass.Numeric],
         b_dtype: type[cutlass.Numeric],
     ):
-        """Narrow the menu to MXF8: both quantized operands fp8."""
-        if a_dtype not in _FP8_DTYPES or b_dtype not in _FP8_DTYPES:
-            raise TypeError(
-                f"Block-scaled EFC supports fp8 A/B only (MXF8); "
-                f"got {a_dtype} / {b_dtype}"
+        """See ``DenseGemmEFC.check_valid_dtypes``, with the block-scaled menu."""
+        self._scale_format(a_dtype, b_dtype)
+        if self.acc_dtype is not cutlass.Float32:
+            raise ValueError(
+                f"The block-scaled MMA accumulates in Float32; got {self.acc_dtype}"
             )
-        super().check_valid_dtypes(a_dtype, b_dtype)
 
     @staticmethod
     def _canonical_sf_numel(mn: int, k: int, batch: int, sf_vec_size: int) -> int:
@@ -187,30 +205,43 @@ class DenseGemmEFCBlockScaled(DenseGemmEFC):
             batch * cute.round_up(mn, _SF_ATOM_MN) * cute.round_up(num_sf_k, _SF_ATOM_K)
         )
 
-    def check_valid_scale_factor_sizes(self, a, b, sfa, sfb):
-        """Check that each scale-factor buffer holds the canonical,
-        atom-padded element count of its operand (``(M, K, L)`` for SFA,
-        ``(N, K, L)`` for SFB).  The kernel reads that whole extent through
-        TMA, so a short buffer would be read out of bounds silently.
+    def check_valid_scale_factors(self, a, b, sfa, sfb):
+        """Check that each scale-factor buffer has the operands' scale dtype
+        and holds the canonical, atom-padded element count of its operand
+        (``(M, K, L)`` for SFA, ``(N, K, L)`` for SFB).  The kernel reads that
+        whole extent through TMA, so a short buffer would be read out of
+        bounds silently.  The fp4 MMA also needs operands contiguous along K.
 
-        :raises ValueError: If a buffer's element count differs from the
-            canonical one.
+        :raises ValueError: If any of these does not hold.
         """
+        sf_dtype, sf_vec_size = self._scale_format(a.element_type, b.element_type)
         for name, operand, sf in (("SFA", a, sfa), ("SFB", b, sfb)):
+            if sf.element_type is not sf_dtype:
+                raise ValueError(
+                    f"{operand.element_type} operands need {sf_dtype} scale "
+                    f"factors; {name} is {sf.element_type}"
+                )
+            if (
+                operand.element_type is cutlass.Float4E2M1FN
+                and operand.stride[1] != 1
+            ):
+                raise ValueError(
+                    f"The fp4 operand of {name} must be contiguous along K."
+                )
             mn, k, batch = operand.shape
-            expected = self._canonical_sf_numel(mn, k, batch, self.sf_vec_size)
+            expected = self._canonical_sf_numel(mn, k, batch, sf_vec_size)
             actual = math.prod(sf.shape)
             if actual != expected:
                 raise ValueError(
                     f"Scale factor {name} must hold {expected} elements for a "
-                    f"({mn}, {k}, {batch}) operand with {self.sf_vec_size}-element "
+                    f"({mn}, {k}, {batch}) operand with {sf_vec_size}-element "
                     f"scale vectors (whole {_SF_ATOM_MN}x{_SF_ATOM_K} scale-factor "
                     f"atoms); got {actual} (shape {tuple(sf.shape)})."
                 )
 
     def check_implementable(self, a, b, d, sfa=None, sfb=None):
         """See ``DenseGemmEFC.check_implementable``; with ``sfa`` and ``sfb``
-        (both or neither) the scale-factor buffer sizes are checked too."""
+        (both or neither) the scale factors are checked too."""
         super().check_implementable(a, b, d)
         if (sfa is None) != (sfb is None):
             raise cutlass.testing.CantImplementError(
@@ -218,7 +249,7 @@ class DenseGemmEFCBlockScaled(DenseGemmEFC):
             )
         if sfa is not None:
             try:
-                self.check_valid_scale_factor_sizes(a, b, sfa, sfb)
+                self.check_valid_scale_factors(a, b, sfa, sfb)
             except ValueError as e:
                 raise cutlass.testing.CantImplementError(
                     f"Configuration error: {e}"
@@ -243,32 +274,30 @@ class DenseGemmEFCBlockScaled(DenseGemmEFC):
                 f"Invalid MMA tiler N={mma_tiler_mn[1]} for block-scaled EFC: "
                 f"expected one of {list(_VALID_TILE_N)}."
             )
+        self._check_cluster_sides()
         super().check_valid_mma_tiler_and_cluster_shape(
             a_dtype, b_dtype, mma_tiler_mn=mma_tiler_mn
         )
 
+    def _check_cluster_sides(self):
+        """A scale-factor atom is too small to be loaded in more than 4 parts,
+        one per CTA that multicasts it."""
+        if max(self.cluster_shape_mn) > 4:
+            raise ValueError(
+                f"Block-scaled EFC needs cluster sides of at most 4; "
+                f"got {self.cluster_shape_mn}."
+            )
+
     def _check_blockscaled_mma_inputs(self, valid_tiler_m):
         """Trace-time gates for the block-scaled MMA, shared with arch
-        subclasses: MXF8 operands, E8M0 vec-32 scales, f32 accumulation,
-        and the tiler M/N menu.  Applied at trace time as well as in
+        subclasses: operand dtypes, f32 accumulation, the cluster sides, and the
+        tiler M/N menu.  Applied at trace time as well as in
         ``check_implementable`` so a direct ``compile`` sees the same menu.
         Tile N is restricted to ``_VALID_TILE_N``: the kernel stages SFB in
         whole 128-row atoms and only knows the two shared-window cases.
         """
-        if self.a_dtype not in _FP8_DTYPES or self.b_dtype not in _FP8_DTYPES:
-            raise TypeError(
-                f"Block-scaled EFC supports fp8 A/B only (MXF8); "
-                f"got {self.a_dtype} / {self.b_dtype}"
-            )
-        if self.sf_dtype is not cutlass.Float8E8M0FNU or self.sf_vec_size != 32:
-            raise TypeError(
-                f"MXF8 requires Float8E8M0FNU scale factors with vector "
-                f"size 32; got {self.sf_dtype} / {self.sf_vec_size}"
-            )
-        if self.acc_dtype is not cutlass.Float32:
-            raise TypeError(
-                f"The block-scaled MMA accumulates in Float32; got {self.acc_dtype}"
-            )
+        self.check_valid_dtypes(self.a_dtype, self.b_dtype)
+        self._check_cluster_sides()
         if self.mma_tiler[0] not in valid_tiler_m:
             raise ValueError(
                 f"Invalid MMA tiler M={self.mma_tiler[0]} for block-scaled "
@@ -283,7 +312,7 @@ class DenseGemmEFCBlockScaled(DenseGemmEFC):
     def _create_tiled_mma(self):
         """Build the block-scaled tiled MMA and record its instruction shape
         for the base class's SF layout setup.  The SM100 builder fixes the
-        instruction K from the operand formats (32 for fp8)."""
+        instruction K from the operand formats (32 for fp8, 64 for fp4)."""
         inst_m = _BLOCKSCALED_INST_M[self.use_2cta_instrs]
         self._check_blockscaled_mma_inputs((inst_m,))
         tiled_mma = utils.sm100.make_blockscaled_trivial_tiled_mma(
@@ -298,7 +327,7 @@ class DenseGemmEFCBlockScaled(DenseGemmEFC):
         )
         inst_k = cute.size(tiled_mma.shape_mnk, mode=[2])
         self._sf_mma_inst_shape = (inst_m, self.mma_tiler[1], inst_k)
-        log(f"sm100 MXF8 atom, inst shape {self._sf_mma_inst_shape}")
+        log(f"sm100 block-scaled atom, inst shape {self._sf_mma_inst_shape}")
         return tiled_mma
 
     def _create_tiled_mma_sfb(self):

@@ -267,6 +267,12 @@ class DenseGemmEFCBlockScaledSm107(_Sm107K64Mixin, DenseGemmEFCBlockScaled):
     permuted accumulator.
     """
 
+    def check_valid_dtypes(self, a_dtype, b_dtype):
+        """See ``DenseGemmEFCBlockScaled.check_valid_dtypes``; MXFP8 only."""
+        if a_dtype is cutlass.Float4E2M1FN:
+            raise ValueError("The Rubin block-scaled EFC supports fp8 A and B only.")
+        super().check_valid_dtypes(a_dtype, b_dtype)
+
     def _create_tiled_mma(self):
         """Build the block-scaled K=64 tiled MMA and record its instruction
         shape for the base class's SF layout setup.  The Bkeep-Breuse

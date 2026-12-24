@@ -58,17 +58,19 @@ One subpackage per architecture provides the operations:
 
    * - Subpackage
      - Dense operation
-     - Block-scaled (MXFP8) operation
+     - Block-scaled operation
    * - ``helpers.efc.dense_gemm.sm100`` (Blackwell)
      - ``DenseGemmEFC``
-     - ``DenseGemmEFCBlockScaled``
+     - ``DenseGemmEFCBlockScaled`` (MXFP8, NVFP4)
    * - ``helpers.efc.dense_gemm.sm107`` (Rubin)
      - ``DenseGemmEFCSm107``
-     - ``DenseGemmEFCBlockScaledSm107``
+     - ``DenseGemmEFCBlockScaledSm107`` (MXFP8)
 
-The block-scaled operations take fp8 ``A`` and ``B`` with E8M0 scale factors
-as extra mainloop inputs, passed right after ``A`` and ``B``; the epilogue sees
-the dequantized accumulator, so everything below applies to them unchanged.
+The block-scaled operations take ``A`` and ``B`` with their scale factors as
+extra mainloop inputs, passed right after ``A`` and ``B``: fp8 with one E8M0
+scale per 32 K elements (MXFP8), or fp4 with one E4M3 scale per 16 K elements
+(NVFP4; multiply by its global scales in the epilogue).  The epilogue sees the
+dequantized accumulator, so everything below applies to them unchanged.
 
 Writing an Epilogue Function
 ----------------------------
@@ -308,6 +310,8 @@ Constraints
   ``Int8``, ``Uint8``, ``Float8E4M3FN`` and ``Float8E5M2``. ``Float32``
   accumulates any of the floating-point types, ``Float16`` accumulates
   ``Float16`` and the fp8 types, and ``Int32`` accumulates the integer types.
+  The block-scaled operations take the fp8 types, or on Blackwell
+  ``Float4E2M1FN`` contiguous along K, and accumulate in ``Float32``.
 - The MMA tiler M is 64 or 128 with one-CTA instructions and 128 or 256 with
   two-CTA instructions (``use_2cta_instrs``); the tiler N is a multiple of 32
   up to 256; the cluster shape has power-of-two sides, at most 16 CTAs, and an
