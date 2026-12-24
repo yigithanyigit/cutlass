@@ -74,22 +74,19 @@ def scale_factor_bytes(rows: int, num_scales: int) -> int:
     return -(-rows // _SF_ATOM_MN) * -(-num_scales // _SF_ATOM_K) * 512
 
 
-def pack_scales(codes: torch.Tensor) -> torch.Tensor:
-    """Place (rows, scales) bytes in buffer order.  The padding holds 0x7f, a large
-    scale in both formats, so a kernel that applies padding gives a wrong result."""
+def pack_scales(codes: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """Place (rows, scales) bytes in buffer order.  The padding holds NaN, so a kernel
+    that applies padding gives a wrong result."""
     rows, num_scales = codes.shape
-    packed = torch.full((scale_factor_bytes(rows, num_scales),), 0x7F, dtype=torch.uint8)
+    nan = {torch.float8_e8m0fnu: 0xFF, torch.float8_e4m3fn: 0x7F}[dtype]
+    packed = torch.full((scale_factor_bytes(rows, num_scales),), nan, dtype=torch.uint8)
     packed[scale_factor_offsets(rows, num_scales)] = codes
-    return packed
+    return packed.view(dtype)
 
 
 def pack_fp4(codes: torch.Tensor) -> torch.Tensor:
     """Two codes per byte along the last axis, the even column in the low half."""
     return codes[..., 0::2] | codes[..., 1::2] << 4
-
-
-def unpack_fp4(packed: torch.Tensor) -> torch.Tensor:
-    return torch.stack((packed & 0xF, packed >> 4), dim=-1).flatten(-2)
 
 
 def decode_fp4(codes: torch.Tensor) -> torch.Tensor:
@@ -110,7 +107,7 @@ def decode_e4m3(codes: torch.Tensor) -> torch.Tensor:
 
 
 def decode_e8m0(codes: torch.Tensor) -> torch.Tensor:
-    return torch.exp2(codes.double() - 127)
+    return torch.where(codes == 255, torch.nan, torch.exp2(codes.double() - 127))
 
 
 def _integers(low, high, shape, generator):
@@ -142,31 +139,33 @@ def make_operand(fmt: str, rows: int, k: int, seed: int, magnitude: float = 1.0)
         return Operand(
             codes.view(torch.float8_e4m3fn),
             value,
-            pack_scales(scales).view(torch.float8_e8m0fnu),
+            pack_scales(scales, torch.float8_e8m0fnu),
         )
     if fmt == "nvfp4":
         codes = _integers(0, 16, (rows, k), g)
         shift = int(math.log2(magnitude))
+        assert -5 <= shift <= 5, "an E4M3 scale has 4 exponent bits"
         scales = _integers(5 + shift << 3, 10 + shift << 3, (rows, -(-k // 16)), g)
         value = decode_fp4(codes) * decode_e4m3(scales).repeat_interleave(16, 1)[:, :k]
         return Operand(
             pack_fp4(codes).view(torch.float4_e2m1fn_x2),
             value,
-            pack_scales(scales).view(torch.float8_e4m3fn),
+            pack_scales(scales, torch.float8_e4m3fn),
         )
     raise ValueError(f"unknown input format {fmt!r}")
 
 
-def matmul(a: Operand, b: Operand, roundings_per_k: float = 1 / 16):
+def matmul(a: Operand, b: Operand):
     """``A x B'`` in fp64, and a bound on the error of the kernel's fp32 accumulator.
 
     The MMA adds K in instruction-sized pieces (at least 16 elements) to an fp32
     accumulator, so an element sees at most K / 16 roundings, each of relative size
     ``_U32`` of a partial sum that ``|A| x |B|'`` bounds.  One more covers the final read.
     """
-    k = a.value.shape[1]
-    product = a.value @ b.value.T
-    bound = (k * roundings_per_k + 1) * _U32 * (a.value.abs() @ b.value.abs().T)
+    a_value, b_value = a.value.cuda(), b.value.cuda()
+    k = a_value.shape[1]
+    product = a_value @ b_value.T
+    bound = (k / 16 + 1) * _U32 * (a_value.abs() @ b_value.abs().T)
     return product, bound
 
 
@@ -190,8 +189,7 @@ def _ulp(value: torch.Tensor, precision: int, min_exponent: int) -> torch.Tensor
 def _round_binary(value, precision, min_exponent, largest):
     ulp = _ulp(value, precision, min_exponent)
     rounded = torch.round(value / ulp) * ulp  # torch.round is ties-to-even
-    limit = largest + 0.5 * _ulp(torch.tensor(largest, dtype=torch.float64), precision, min_exponent)
-    return torch.where(rounded.abs() >= limit, torch.inf * value.sign(), rounded)
+    return torch.where(rounded.abs() > largest, torch.inf * value.sign(), rounded)
 
 
 _PRECISION = {torch.float32: (24, -126), torch.bfloat16: (8, -126), torch.float8_e4m3fn: (4, -6)}
@@ -211,17 +209,23 @@ def check(got, epilogue, product, bound, ops: int = 8):
       (``2 * _U32``) of that largest intermediate;
     * one rounding to the output type, half a unit in its last place.
     """
-    value, largest = epilogue(product)
+    saturated = 448.0 if got.dtype == torch.float8_e4m3fn else torch.inf
+
+    def expect(accumulator):
+        value, largest = epilogue(accumulator)
+        return value.clamp(-saturated, saturated), largest
+
+    value, largest = expect(product)
     carried = torch.zeros_like(value)
     for even, odd in itertools.product((-1, 1), repeat=2):
         shifted = product.clone()
         shifted[:, 0::2] += even * bound[:, 0::2]
         shifted[:, 1::2] += odd * bound[:, 1::2]
-        carried = torch.maximum(carried, (value - epilogue(shifted)[0]).abs())
+        carried = torch.maximum(carried, (value - expect(shifted)[0]).abs())
     carried = carried + ops * 2 * _U32 * largest
     allowed = carried + 0.5 * _ulp(value.abs() + carried, *_PRECISION[got.dtype])
     expected = round_to(value, got.dtype)
-    got = got.cpu().double().view_as(value)
+    got = got.double().view_as(value)
     wrong = torch.where(expected.isfinite(), ~((got - value).abs() <= allowed), got != expected)
     if wrong.any():
         first = tuple(wrong.nonzero()[0].tolist())

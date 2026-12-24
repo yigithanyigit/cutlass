@@ -60,11 +60,12 @@ def _normal(shape, seed, dtype=torch.float32):
 
 
 def _wide(x):
-    return x.cpu().double()
+    return x.double()
 
 
 def _output(m, n, dtype):
-    return torch.empty(m, n, dtype=dtype, device="cuda")
+    # NaN, so an element the kernel does not write is wrong whatever its expected value.
+    return torch.full((m, n), torch.nan, dtype=dtype, device="cuda")
 
 
 def store(m, n, dtype, scale):
@@ -91,13 +92,13 @@ def scalar(m, n, dtype, scale):
     )
 
 
-def vectors(m, n, dtype, scale):
+def vectors(m, n, dtype, scale, **transport):
     """Catches swapped rows and columns, a vector of the wrong tile, a dropped input."""
 
     def epilogue(efc_config, D, row_scale, col_scale, col_bias):
-        value = efc_config.accum() * row_scale.remap_modes[0, :, :].load()
-        value = value * col_scale.remap_modes[:, 0, :].load()
-        D.store(value + col_bias.remap_modes[:, 0, :].load())
+        value = efc_config.accum() * row_scale.remap_modes[0, :, :].load(**transport)
+        value = value * col_scale.remap_modes[:, 0, :].load(**transport)
+        D.store(value + col_bias.remap_modes[:, 0, :].load(**transport))
 
     d = _output(m, n, dtype)
     r, c = _normal(m, 11) * scale, _normal(n, 12)
