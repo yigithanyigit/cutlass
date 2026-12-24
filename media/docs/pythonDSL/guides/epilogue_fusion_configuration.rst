@@ -75,6 +75,18 @@ scale per 32 K elements (MXFP8), or fp4 with one E4M3 scale per 16 K elements
 (NVFP4; multiply by its global scales in the epilogue).  The epilogue sees the
 dequantized accumulator, so everything below applies to them unchanged.
 
+An epilogue can also write NVFP4 and MXFP8, with scale factors that it computes:
+
+.. code-block:: python
+
+   def epilogue(efc_config, D, SFD, alpha, norm):
+       D.store(efc_config.accum() * alpha, scales=SFD, norm_constant=norm)
+
+``D`` is an fp4 or fp8 (E4M3) tensor with contiguous rows, and ``SFD`` a flat buffer in
+the layout of the operands' scale factors, so the pair can be an operand of the
+next GEMM. An element's value is ``code * scale / norm``. ``N`` must be a multiple
+of 16 (NVFP4) or 32 (MXFP8).
+
 Writing an Epilogue Function
 ----------------------------
 

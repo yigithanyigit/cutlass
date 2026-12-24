@@ -64,9 +64,9 @@ import cutlass.utils as utils
 import cutlass.utils.blockscaled_layout as blockscaled_utils
 from cutlass.cute.nvgpu import tcgen05
 
-from helpers.efc import log
+from helpers.efc import log, num_scale_elements
 
-from .._operation import check_tma_strides
+from .._operation import check_scale_buffer
 from ._operation import DenseGemmEFC
 
 # A/B dtype: (scale-factor dtype, K elements per scale factor)
@@ -83,9 +83,6 @@ _BLOCKSCALED_INST_M = {False: 128, True: 256}  # keyed by use_2cta_instrs
 # Tile N menu: whole 128-row SFB atoms, or the shared-window halves of one
 # (64) and of two (192); see the module docstring.
 _VALID_TILE_N = (64, 128, 192, 256)
-# The scale-factor atom: 128 rows of M (SFA) or N (SFB) by 4 scales along K.
-_SF_ATOM_MN = 128
-_SF_ATOM_K = 4
 
 
 class DenseGemmEFCBlockScaled(DenseGemmEFC):
@@ -196,18 +193,6 @@ class DenseGemmEFCBlockScaled(DenseGemmEFC):
             )
 
     @staticmethod
-    def _canonical_sf_numel(mn: int, k: int, batch: int, sf_vec_size: int) -> int:
-        """Element count of the canonical scale-factor buffer of an
-        ``(MN, K, L)`` operand: whole 128-row by 4-scale atoms, the extent
-        ``tile_atom_to_shape_SF`` spans and the kernel's TMA reads."""
-        # One scale per sf_vec_size K elements, padded to whole atoms along
-        # both MN (128 rows) and K (4 scales).
-        num_sf_k = cute.ceil_div(k, sf_vec_size)
-        return (
-            batch * cute.round_up(mn, _SF_ATOM_MN) * cute.round_up(num_sf_k, _SF_ATOM_K)
-        )
-
-    @staticmethod
     def _check_operand_majors(a, b):
         """The fp4 MMA only takes operands that are contiguous along K."""
         for name, operand in (("A", a), ("B", b)):
@@ -231,16 +216,15 @@ class DenseGemmEFCBlockScaled(DenseGemmEFC):
                     f"{operand.element_type} operands need {sf_dtype} scale "
                     f"factors; {name} is {sf.element_type}"
                 )
-            check_tma_strides(name, sf)
+            check_scale_buffer(name, sf)
             mn, k, batch = operand.shape
-            expected = self._canonical_sf_numel(mn, k, batch, sf_vec_size)
+            expected = num_scale_elements(mn, k, batch, sf_vec_size)
             actual = math.prod(sf.shape)
             if actual != expected:
                 raise ValueError(
                     f"Scale factor {name} must hold {expected} elements for a "
                     f"({mn}, {k}, {batch}) operand with {sf_vec_size}-element "
-                    f"scale vectors (whole {_SF_ATOM_MN}x{_SF_ATOM_K} scale-factor "
-                    f"atoms); got {actual} (shape {tuple(sf.shape)})."
+                    f"scale vectors (whole 128x4 scale-factor atoms); got {actual} (shape {tuple(sf.shape)})."
                 )
 
     def check_implementable(self, a, b, d, sfa=None, sfb=None):

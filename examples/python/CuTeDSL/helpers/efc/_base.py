@@ -695,6 +695,16 @@ class EFC(typing.Generic[JITT, KernelT]):
         log(
             f"tensor attributes = {NEWLINE_AND_TAB}{NEWLINE_AND_TAB.join([name + ':' + TAB + str(attributes) for name, attributes in self.parameter_attributes.items()])}"
         )
+        for name, attributes in self.parameter_attributes.items():
+            source = self.parameter_attributes[attributes.mapped_source or name]
+            if source.scales_of is not None and (
+                attributes.is_read or attributes.is_written or not source.is_tensor
+            ):
+                raise ValueError(
+                    f"Parameter '{attributes.mapped_source or name}' receives block "
+                    f"scales: it must be a tensor that the epilogue does not use for "
+                    f"anything else."
+                )
         # Keep track of all the epilogue tensor use cases per name:
         self.used_tensor_names = []
         self.read_tensor_names = []

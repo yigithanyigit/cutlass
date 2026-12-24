@@ -65,6 +65,12 @@ state that differs between phases.
 """
 
 from ._base import EFC, VariadicParameters
+from ._block_scales import (
+    BLOCK_SCALED_OUTPUTS,
+    num_scale_elements,
+    partition_blocks,
+    store_scales,
+)
 from ._helpers import (
     ACTIVATION_FUNCTIONS,
     NEWLINE_AND_TAB,
@@ -91,6 +97,7 @@ from ._tensor import (
 
 __all__ = [
     "ACTIVATION_FUNCTIONS",
+    "BLOCK_SCALED_OUTPUTS",
     "EFC",
     "NEWLINE_AND_TAB",
     "TAB",
@@ -107,7 +114,10 @@ __all__ = [
     "SplitPart",
     "analysis_result_of",
     "narrow_epi_tile_n",
+    "num_scale_elements",
+    "partition_blocks",
     "split_factor_of",
+    "store_scales",
     "Transport",
     "remap_modes",
     "torch_tensor_remap_modes",

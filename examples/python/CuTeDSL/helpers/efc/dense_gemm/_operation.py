@@ -42,6 +42,8 @@ tcgen05 epilogue copy/partition helpers, ...).
 
 from __future__ import annotations
 
+import math
+
 import cutlass
 import cutlass.cute as cute  # noqa: F401 — used inside method bodies.
 from cutlass.utils.gemm.sm100 import transform_partitioned_tensor_layout
@@ -75,6 +77,58 @@ def check_tma_strides(name, tensor):
                 f"of shape {tuple(tensor.shape)} has one of {stride * bits / 8:g} "
                 f"bytes."
             )
+
+
+def check_scale_buffer(name, scales):
+    """Check that a buffer of scale factors has no gaps and an address TMA can use.  The
+    kernel ignores its shape.
+
+    :raises ValueError: If it does not.
+    """
+    size = 1
+    modes = [(s, e) for e, s in zip(scales.shape, scales.stride) if e > 1]
+    for stride, extent in sorted(modes):
+        if stride != size:
+            raise ValueError(f"The scale buffer '{name}' must be contiguous.")
+        size *= extent
+    if scales.data_ptr % 16 != 0:
+        raise ValueError(
+            f"The scale buffer '{name}' must start at a multiple of 16 bytes."
+        )
+
+
+def check_block_scales(name, scales, output_name, output, shape_mnl):
+    """Check that the epilogue can write the block scales of ``output`` to ``scales``.
+
+    :param shape_mnl: The shape of the GEMM's output.
+    :raises ValueError: If the output's type or shape cannot have block scales, or
+        the buffer has another type or size.
+    """
+    if output.element_type not in common_efc.BLOCK_SCALED_OUTPUTS:
+        raise ValueError(
+            f"{output_name} has block scales, so it must be fp4 (NVFP4) or fp8 e4m3 "
+            f"(MXFP8); got {output.element_type}."
+        )
+    dtype, block_size, _ = common_efc.BLOCK_SCALED_OUTPUTS[output.element_type]
+    if tuple(output.shape) != shape_mnl:
+        raise ValueError(
+            f"{output_name} must have the shape of the output, {shape_mnl}; got "
+            f"{tuple(output.shape)}."
+        )
+    rows, columns, batch = shape_mnl
+    if output.stride[1] != 1 or columns % block_size != 0:
+        raise ValueError(
+            f"{output_name} has one scale per {block_size} columns: its rows must be "
+            f"contiguous and N a multiple of {block_size}; got N = {columns}."
+        )
+    expected = common_efc.num_scale_elements(rows, columns, batch, block_size)
+    actual = math.prod(scales.shape)
+    if scales.element_type is not dtype or actual != expected:
+        raise ValueError(
+            f"{name} must hold {expected} scales of type {dtype} for the output "
+            f"{shape_mnl}; got {actual} of {scales.element_type}."
+        )
+    check_scale_buffer(name, scales)
 
 
 class CompiledGemm:
@@ -496,7 +550,12 @@ class _DenseGemmEFCKernelBase(common_efc.EFC.Kernel):
                     self.tTR_rD_direct[tensor_name]
                 )
                 return
-            epilogue_context.store[tensor_name] = self.tRS_rD[tensor_name]
+            # The body sees the registers in the order it has the accumulator in.
+            epilogue_context.store[tensor_name] = (
+                self.retile_t2r_fragment(self.tTR_rD[tensor_name])
+                if attributes.accum_split_parts is None
+                else self.tRS_rD[tensor_name]
+            )
             log(
                 f"Kernel.epilogue_computation store_setup: epilogue_context.store[{tensor_name}] = {epilogue_context.store[tensor_name]!s}"
             )
@@ -718,6 +777,40 @@ class _DenseGemmEFCKernelBase(common_efc.EFC.Kernel):
             )
 
         self.foreach_written_tensor(f)
+
+    def store_block_scales(
+        self, epilogue_context, tensor_name, value, scales_name, norm_constant
+    ):
+        """Write the block scales of ``value``, which the epilogue stores to
+        ``tensor_name``, and return ``value`` divided by them."""
+        coordinates = self.tTR_cC_direct_partitioned[
+            (None, None, None, None, None, *epilogue_context.mma_tile_coord_mnl)
+        ]
+        coordinates = cutlass.cute.group_modes(
+            coordinates, 3, cutlass.cute.rank(coordinates)
+        )[(None, None, None, epilogue_context.subtile_idx)]
+        coordinates = self.retile_t2r_fragment(coordinates)
+        # This subtile's output stage is free until the codes are stored to it.
+        stage = self.smem_written[tensor_name][(None, None, epilogue_context.d_buffer)]
+        scratch = cutlass.cute.make_tensor(
+            cutlass.cute.recast_ptr(stage.iterator, dtype=cutlass.Float32),
+            cutlass.cute.make_layout(
+                cutlass.cute.size_in_bytes(stage.element_type, stage.layout) // 4
+            ),
+        )
+        return common_efc.store_scales(
+            value,
+            self.parameter[scales_name],
+            norm_constant,
+            self.efc.jit.tensor_dtype[tensor_name],
+            self.block_partitions[tensor_name],
+            cutlass.cute.group_modes(coordinates, 0, cutlass.cute.rank(coordinates)),
+            self.output_shape_mnl,
+            self.epi_tidx,
+            32 * len(self.operation.epilogue_warp_id),
+            scratch,
+            epilogue_context.reduce_barrier,
+        )
 
     @staticmethod
     def split_vectors(fragment, vector_elements):

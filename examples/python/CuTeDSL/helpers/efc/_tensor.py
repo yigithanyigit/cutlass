@@ -796,6 +796,8 @@ class Tensor:
         # to the ``degenerate_to_scalar`` case (all-``:`` remap
         # subscript); see DESIGN.md "Scalar Reduction".
         reduce_op: typing.Any = None
+        # The parameter whose block scales this buffer receives, or None.
+        scales_of: str = None
         # True if ``reduce`` folds an ``accum_split`` part.
         reduces_split_part: bool = False
 
@@ -1029,6 +1031,8 @@ class Tensor:
         *,
         via: Transport = Transport.TMA,
         num_bits_per_copy: int | None = None,
+        scales: Tensor | None = None,
+        norm_constant=1.0,
     ):
         """Store a tensor value inside the EFC function.
 
@@ -1045,7 +1049,18 @@ class Tensor:
         Transport.SYNC_GMEM_STORE``.  ``None`` means "auto-derive in
         the kernel from the per-thread fragment's max-common-layout,
         capped at 256 bits".
+
+        ``scales`` makes this a block-scaled output, NVFP4 for an fp4 tensor
+        and MXFP8 for an fp8 one: the epilogue computes one scale per 16 or 32
+        columns of a row, writes it to the parameter ``scales`` (a flat buffer in
+        the layout of the operands' scale factors) and stores
+        ``value * norm_constant / scale``.  ``norm_constant`` moves the scales into
+        the range of their type; divide by it when you read the output.
         """
+        if scales is not None and via is not Transport.TMA:
+            raise ValueError(
+                f"Tensor '{self.name}' has block scales, so it is stored with TMA."
+            )
         if via not in _STORE_TRANSPORTS:
             raise ValueError(
                 f"Tensor.store() ``via`` must be one of "
@@ -1061,6 +1076,8 @@ class Tensor:
                 # Record that the tensor is written:
                 self.attributes.is_written = True
                 self._record_split_provenance(value)
+                if scales is not None:
+                    self._record_scales(scales)
 
             case Phase.ThreadOperation:
                 # Both paths surface a register fragment via
@@ -1071,9 +1088,21 @@ class Tensor:
                 # store fires after the body returns.
                 tRS_rD = self.configuration.epilogue_context.store[self.name]
                 self._check_store_fragment(value, tRS_rD)
+                if scales is not None:
+                    value = self.efc.kernel.store_block_scales(
+                        self.configuration.epilogue_context,
+                        self.name,
+                        value,
+                        scales.name,
+                        norm_constant,
+                    )
                 tRS_rD.store(value.to(self.efc.jit.tensor_dtype[self.name]))
 
             case Phase.PyTorchEvaluation:
+                if scales is not None:
+                    raise NotImplementedError(
+                        "Block-scaled outputs have no PyTorch evaluation."
+                    )
                 # Assign the PyTorch tensor target with the given value.
                 self.configuration.args[self.name].copy_(value)
 
@@ -1081,6 +1110,21 @@ class Tensor:
                 raise NotImplementedError(
                     f"store({self.name}) not implemented for phase {self.phase}"
                 )
+
+    def _record_scales(self, scales):
+        """Record that ``scales`` receives this tensor's block scales."""
+        if self.attributes.accum_split_parts is not None:
+            raise ValueError(
+                f"Tensor '{self.name}' is stored from accum_split parts, which "
+                f"cannot have block scales."
+            )
+        if self.attributes.mapped_source or scales.attributes.mapped_source:
+            raise ValueError(
+                f"Tensor '{self.name}' has block scales: remap neither it nor them."
+            )
+        if scales.attributes.scales_of is not None:
+            raise ValueError(f"Tensor '{scales.name}' receives block scales twice.")
+        scales.attributes.scales_of = self.name
 
     def _check_store_fragment(self, value, destination):
         """Check that ``value`` fills this tensor's store fragment exactly.

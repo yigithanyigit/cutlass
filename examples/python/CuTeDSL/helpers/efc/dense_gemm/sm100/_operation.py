@@ -54,7 +54,12 @@ from helpers.static_persistent_tile_scheduler import (
 )
 
 from . import _helpers
-from .._operation import CompiledGemm, _DenseGemmEFCKernelBase, check_tma_strides
+from .._operation import (
+    CompiledGemm,
+    _DenseGemmEFCKernelBase,
+    check_block_scales,
+    check_tma_strides,
+)
 
 """
 Common base infrastructure for high-performance persistent batched dense GEMM with custom epilogue fusion
@@ -447,6 +452,7 @@ class _DenseGemmEFCJIT(common_efc.EFC.JIT):
         """Get the smem_layout for the tensors used in the EFC."""
         self.smem_layout_staged_read = {}
         self.smem_layout_staged_written = {}
+        self.written_layout = {}  # which axis of each written tensor is contiguous
 
         def f(tensor, tensor_name, attributes):
             if not attributes.is_staged:
@@ -470,6 +476,7 @@ class _DenseGemmEFCJIT(common_efc.EFC.JIT):
                     f"JIT.smem_layout read self.smem_layout_staged_read[{tensor_name}] = {self.smem_layout_staged_read[tensor_name]!s}"
                 )
             if attributes.is_written:
+                self.written_layout[tensor_name] = tensor_layout
                 self.smem_layout_staged_written[tensor_name] = (
                     cutlass.utils.blackwell_helpers.make_smem_layout_epi(
                         tensor.element_type,
@@ -617,10 +624,11 @@ class _DenseGemmEFCJIT(common_efc.EFC.JIT):
                 not attributes.is_tensor
                 or attributes.degenerate_to_scalar
                 or attributes.reduce_op is not None
+                or attributes.scales_of is not None
             ):
                 # Single argument under ``name`` for: dynamic scalars,
-                # degenerate scalar broadcasts, and non-scalar reduce
-                # destinations.  A non-scalar reduce target passes its
+                # degenerate scalar broadcasts, scale buffers, and non-scalar
+                # reduce destinations.  A non-scalar reduce target passes its
                 # zero-stride (M, N, L) view (no TMA atoms); the kernel
                 # partitions it like a written tensor and atomic-scatters
                 # into it.
@@ -660,8 +668,8 @@ class _DenseGemmEFCJIT(common_efc.EFC.JIT):
         arg = self.efc.kernel.arg
 
         def populate_the_kernel_arguments(value, name, attributes):
-            if not attributes.is_tensor:
-                # Just propagate the dynamic scalar with the same name.
+            if not attributes.is_tensor or attributes.scales_of is not None:
+                # Just propagate the dynamic scalar or the scale buffer.
                 arg[name] = value
             elif attributes.degenerate_to_scalar:
                 # The tensor broadcast is optimized out as a single scalar
@@ -812,6 +820,7 @@ class _DenseGemmEFCKernel(_DenseGemmEFCKernelBase):
 
         # Store tensor.
         self.tiled_copy_r2s = {}
+        self.tTR_rD = {}  # the T2R register behind each unsplit ``tRS_rD`` view
         self.tRS_rD = {}
         self.tRS_sD = {}
         self.bSG_sD = {}  # ((ATOM_V, REST_V), EPI_M, EPI_N)
@@ -941,12 +950,15 @@ class _DenseGemmEFCKernel(_DenseGemmEFCKernelBase):
                 # So construct a minimal mock-up with the required
                 # information.
                 faux_gemm = types.SimpleNamespace()
-                faux_gemm.c_layout = self.operation.d_layout
-                faux_gemm.c_dtype = self.operation.d_dtype
+                # The copy suits the axis order and the width of the elements it moves,
+                # so both are this tensor's own, not the widest output's.
+                faux_gemm.c_layout = self.efc.jit.written_layout[tensor_name]
+                faux_gemm.c_dtype = element_type
                 faux_gemm.acc_dtype = self.operation.acc_dtype
                 if cutlass.const_expr(num_parts is None):
                     # (T2R, T2R_M, T2R_N)
                     tTR_rD = cutlass.cute.make_rmem_tensor(tTR_rAcc.shape, element_type)
+                    self.tTR_rD[tensor_name] = tTR_rD
                     (
                         self.tiled_copy_r2s[tensor_name],
                         self.tRS_rD[tensor_name],  # (R2S, R2S_M, R2S_N)
@@ -1054,7 +1066,11 @@ class _DenseGemmEFCKernel(_DenseGemmEFCKernelBase):
         self.tTR_cC_direct_partitioned = None
         if any(
             attributes.is_tensor
-            and (attributes.is_direct or attributes.reduce_op is not None)
+            and (
+                attributes.is_direct
+                or attributes.reduce_op is not None
+                or attributes.scales_of is not None
+            )
             for attributes in self.efc.parameter_attributes.values()
         ):
             cC_epi = cute.flat_divide(self.tCcC, epi_tile)
@@ -1198,6 +1214,8 @@ class _DenseGemmEFCKernel(_DenseGemmEFCKernelBase):
                 key=lambda name: self.efc.jit.tensor_dtype[name].width,
             )
             self.retile_t2r_fragment = self.tiled_copy_r2s[r2s_name].retile
+        self.partition_block_scales(tiled_copy_t2r, epi_tile)
+        self.epi_tidx = epi_tidx
         # The retiled fragment is now known, so an epilogue splitting the
         # accumulator can be rejected here -- once per kernel, before the
         # subtile loop -- rather than from inside the user body.
@@ -1211,6 +1229,45 @@ class _DenseGemmEFCKernel(_DenseGemmEFCKernelBase):
                 self.efc.accum_split_factor,
                 tiled_copy_t2r,
                 epi_tile,
+            )
+
+    def partition_block_scales(self, tiled_copy_t2r, epi_tile):
+        """Find who holds the blocks of every output with block scales."""
+        tile_n = self.operation.mma_tiler[1]
+        # (EPI_TILE_M, EPI_TILE_N, EPI_M, EPI_N)
+        subtiles = cute.flat_divide(
+            cute.make_identity_tensor(self.operation.cta_tile_shape_mnk[:2]), epi_tile
+        )
+
+        def coordinates_of(thread, subtile_n=0):
+            fragment = tiled_copy_t2r.get_slice(thread).partition_D(subtiles)
+            fragment = fragment[(None, None, None, 0, subtile_n)]
+            fragment = self.retile_t2r_fragment(fragment)
+            fragment = cute.group_modes(fragment, 0, cute.rank(fragment))
+            return [fragment[i] for i in range(cute.size(fragment))]
+
+        for name in self.tTR_rD:
+            if self.efc.jit.tensor_dtype[name].width >= 8:
+                continue
+            columns = coordinates_of(0)
+            if any((m, n ^ 1) not in columns for m, n in columns):
+                raise ValueError(
+                    f"Output '{name}' has two elements per byte, but with this MMA "
+                    f"tile a thread holds single columns.  Use a larger tile M."
+                )
+
+        self.block_partitions = {}
+        for attributes in self.efc.parameter_attributes.values():
+            if attributes.scales_of is None:
+                continue
+            num_subtiles_n = tile_n // cute.size(epi_tile[1])
+            steps = [coordinates_of(0, i)[0][1] for i in range(num_subtiles_n)]
+            dtype = self.efc.jit.tensor_dtype[attributes.scales_of]
+            self.block_partitions[attributes.scales_of] = common_efc.partition_blocks(
+                coordinates_of,
+                tiled_copy_t2r.size,
+                math.gcd(tile_n, *steps),
+                common_efc.BLOCK_SCALED_OUTPUTS[dtype][1],
             )
 
     @trace_in_mlir
@@ -2372,6 +2429,7 @@ class DenseGemmEFC:
         # addresses differ per subtile, unlike the scalar
         # case's single address).
         epilogue_context.subtile_idx = subtile_idx
+        epilogue_context.d_buffer = d_buffer
         epilogue_context.mma_tile_coord_mnl = mma_tile_coord_mnl
         log(f"before retile_t2r_fragment, tTR_rAcc = {tTR_rAcc!s}")
         log(f"retile_t2r_fragment(tTR_rAcc) = {retile_t2r_fragment(tTR_rAcc)!s}")
@@ -4084,6 +4142,12 @@ class DenseGemmEFC:
         check_tma_strides("A", a)
         check_tma_strides("B", b)
         names = self.efc.epilogue_parameter_names
-        for name, argument in zip(names, arguments[-len(names) :]):
+        supplemental = dict(zip(names, arguments[-len(names) :]))
+        for name, argument in supplemental.items():
             if name in self.efc.tma_parameter_names:
                 check_tma_strides(name, argument)
+            output_name = self.efc.parameter_attributes[name].scales_of
+            if output_name is not None:
+                output = supplemental[output_name]
+                shape_mnl = (a.shape[0], b.shape[0], a.shape[2])
+                check_block_scales(name, argument, output_name, output, shape_mnl)

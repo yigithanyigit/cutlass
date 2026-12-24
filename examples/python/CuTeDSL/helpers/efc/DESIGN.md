@@ -19,6 +19,7 @@
 15. [Debugging & Logging](#15-debugging--logging)
 16. [Block-Scaled (MX) Operands](#16-block-scaled-mx-operands)
 17. [Blackwell RTX (SM120)](#17-blackwell-rtx-sm120)
+18. [Block-Scaled Outputs](#18-block-scaled-outputs)
 
 ---
 
@@ -2069,6 +2070,46 @@ other runs its epilogue.
 
 ---
 
+## 18. Block-Scaled Outputs
+
+```python
+def epilogue(efc_config, D, SFD, alpha, norm):
+    D.store(efc_config.accum() * alpha, scales=SFD, norm_constant=norm)
+```
+
+An fp4 `D` becomes NVFP4 (one E4M3 scale per 16 columns) and an fp8 e4m3 `D`
+becomes MXFP8 (one E8M0 scale per 32).  `SFD` is a flat buffer in the layout of the
+operands' scale factors, so `D` and `SFD` can be A and SFA of the next GEMM.  The
+code is in `_block_scales.py` and does the steps of C++ EVT's
+`BlockScaleFactorRowStore` in the same order, so the bits agree:
+
+1. `peak` = largest magnitude of the block.
+2. `scale` = `peak * (norm / largest)`, rounded to the scale type; `largest` is 6 or 448.
+3. `code` = `value * (norm / scale)`, rounded to the type of `D`.
+
+`norm_constant` keeps the scales in the range of their type (E4M3 ends at 448).  The
+value of an element is `code * scale / norm`.
+
+**Who holds a block.**  `partition_blocks` reads the thread-value layout at trace
+time.  Elements in one thread's registers fold there.  When neighbour lanes hold parts
+of a block they fold with shuffles, and warps fold through SMEM.  On SM100 a thread
+holds whole blocks, but with an MMA tile M of 64 four lanes share them.  On SM120 four lanes hold an NVFP4 block, and eight lanes of two
+warps an MXFP8 one.
+
+**Synchronization.**  Only the fold between warps shares memory: one lane of those that
+share a block writes its peaks to this subtile's own output stage, which is free until the codes are stored, then
+the epilogue warps join the barrier of the subtile loop, read, and join it again.
+
+**Limits**, all refused with an error: `N` is a multiple of the block, rows of `D` are
+contiguous, `D` is stored with TMA and not remapped, and the value is not an
+`accum_split` part.  `SFD` is contiguous, starts at a multiple of 16 bytes and has no
+other use in the epilogue.  An fp4 `D` needs an MMA tile with which one thread holds both
+elements of a byte, so on SM100 not a tile M of 64.  An MMA tile and output types that make an epilogue
+tile of parts of blocks are refused too.  Scale slots past the output, up to
+the end of a 128x4 atom, can be overwritten.
+
+---
+
 ## Key Source Files Reference
 
 All framework files are under `examples/CuTeDSL/helpers/efc/`
@@ -2095,6 +2136,7 @@ and example files under
 | `dense_gemm/sm100/_operation.py` | sm100-specific `DenseGemmEFC` operation class plus `_DenseGemmEFCJIT` and `_DenseGemmEFCKernel` subclasses, warp specialization, TMA, pipelines, persistent tile scheduling |
 | `dense_gemm/sm100/_helpers.py` | sm100 copy/partition helpers (TMEM, SMEM-load, GMEM TMA-store) |
 | `dense_gemm/sm100/_blockscaled.py` | `DenseGemmEFCBlockScaled`: the block-scaled (MX) operation on the base's scale-factor machinery (section 16) |
+| `_block_scales.py` | Scales and codes of NVFP4 and MXFP8 outputs (section 18) |
 | `dense_gemm/sm120/_operation.py` | Blackwell RTX `DenseGemmEFCBlockScaledSm120`: warp-level MMAs, two warp groups in turns (section 17) |
 | `dense_gemm/sm107/_operation.py` | Rubin `DenseGemmEFCSm107` and `DenseGemmEFCBlockScaledSm107`: K=64 MMA builders, Bkeep-Breuse issue loops, shared `_Sm107K64Mixin` |
 
