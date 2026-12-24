@@ -43,7 +43,7 @@ import cutlass
 import efc_cases
 import efc_reference as ref
 from cutlass.cute.runtime import from_dlpack
-from helpers.efc import Transport
+from helpers.efc import ACTIVATION_FUNCTIONS, Transport
 
 # One row, one short of and one past each tile edge, unequal M, N and K, outputs
 # narrower than a subtile, and many tiles per CTA.  TMA needs 16-byte rows, so N is a
@@ -60,12 +60,14 @@ DTYPES = [torch.bfloat16, torch.float32, torch.float8_e4m3fn]
 
 
 def pytest_generate_tests(metafunc):
-    """``fmt`` and ``tile`` come from the GPU's test module, ``scaled`` is a format
-    with scale factors, ``simple`` the GPU's simplest one, for tests of anything else."""
+    """``fmt`` and ``tile`` come from the GPU's test module, ``scaled`` is a format with
+    scale factors, ``plain`` one without, ``simple`` the GPU's simplest one, for tests of
+    anything else."""
     gpu = metafunc.module
     values = {
         "fmt": list(gpu.OPERATIONS),
         "scaled": [fmt for fmt in gpu.OPERATIONS if fmt in ("mxfp8", "nvfp4")],
+        "plain": [fmt for fmt in gpu.OPERATIONS if fmt in ("fp8", "bf16")],
         "simple": list(gpu.OPERATIONS)[:1],
         "tile": [gpu.BASE_TILE, *gpu.TILES],
         "other_tile": gpu.TILES,
@@ -288,10 +290,12 @@ def test_efc_operand_types_and_short_k(gpu, operand, dtype, k):
     """Catches an operand type read as another one, and a loop that needs two K tiles."""
     m, n = 1544, 1440
     generator = torch.Generator().manual_seed(1)
-    a, b = (torch.randint(-1, 2, (1, x, k), generator=generator).double() for x in (m, n))
+    # Every type here holds the multiples of 1/4 up to 7/4, so the products are exact.
+    a, b = (torch.randint(-7, 8, (1, x, k), generator=generator) / 4 for x in (m, n))
+    a, b = a.double(), b.double()
     d = torch.empty(1, m, n, device="cuda")
     case = efc_cases.Case(lambda efc_config, D: D.store(efc_config.accum()), [d], None)
-    operands = [ref.make_integers(operand, x, dtype) for x in (a, b)]
+    operands = [ref.make_exact(operand, x, dtype) for x in (a, b)]
     efc_cases.compile_gemm(make_gemm(gpu, operand, case.epilogue), *operands, case)(*operands, case)
     assert torch.equal(d.cpu().double(), a @ b.mT)
 
@@ -383,7 +387,7 @@ def test_efc_batches_of_block_scaled_operands(gpu, scaled, k, tile):
 @pytest.mark.parametrize("via", [Transport.TMA, Transport.SYNC_GMEM_STORE])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("major", ["m", "n"])
-def test_efc_majors_and_batches(gpu, simple, major, dtype, tile, via):
+def test_efc_majors_and_batches(gpu, plain, major, dtype, tile, via):
     """Catches a mixed-up axis, batch or stride: outputs with contiguous columns or rows,
     three batches, and vectors read and reduced whose elements are not adjacent."""
 
@@ -400,7 +404,8 @@ def test_efc_majors_and_batches(gpu, simple, major, dtype, tile, via):
     sign = torch.randint(-1, 2, (m, batch), generator=generator).double()
     bias = torch.randint(-9, 9, (n, batch), generator=generator).double()
     product = (a @ b.mT) * sign.mT[:, :, None] + bias.mT[:, None]  # small integers: exact
-    a, b = (ref.make_integers(simple, x) for x in (a, b))
+    operand_type = torch.bfloat16 if plain == "bf16" else torch.float8_e4m3fn
+    a, b = (ref.make_exact(plain, x, operand_type) for x in (a, b))
 
     if major == "m":
         d = torch.empty(batch, n, m, dtype=dtype, device="cuda").mT
@@ -413,7 +418,7 @@ def test_efc_majors_and_batches(gpu, simple, major, dtype, tile, via):
         for x in (sign.float().cuda(), bias.float().cuda(), row_max, col_sum)
     ]
     case = efc_cases.Case(epilogue, [d, *vectors], None)
-    efc_cases.compile_gemm(make_gemm(gpu, simple, epilogue, tile), a, b, case)(a, b, case)
+    efc_cases.compile_gemm(make_gemm(gpu, plain, epilogue, tile), a, b, case)(a, b, case)
     assert torch.equal(d.cpu().double(), product)
     assert torch.equal(row_max.cpu().double(), product.amax(2).mT)
     assert torch.equal(col_sum.cpu().double(), product.sum(1).mT)
@@ -580,13 +585,75 @@ def test_efc_refuses_empty_operands(gpu, fmt, which):
         run(a, b, case)
 
 
+@pytest.mark.parametrize("name", ACTIVATION_FUNCTIONS)
+def test_efc_activations(gpu, simple, name):
+    """Catches a wrong formula, sign or constant in a built-in activation."""
+    for level in (1.0, 30.0):  # 30: past the ends of tanh, sigmoid and hardswish
+        run_and_check(gpu, simple, efc_cases.activation(name), (1543, 1056, 160), level=level)
+
+
+def test_efc_refuses_adjacent_batches(gpu, simple):
+    """Catches batches of 1x1 whose elements TMA would write 16 bytes apart."""
+    a, b = (ref.make_exact(simple, torch.ones(2, 1, 128).double()) for _ in "ab")
+    d = torch.empty(2, 1, 1, device="cuda")
+    case = efc_cases.Case(lambda efc_config, D: D.store(efc_config.accum()), [d], None)
+    with pytest.raises(ValueError, match="16 bytes"):
+        efc_cases.compile_gemm(make_gemm(gpu, simple, case.epilogue), a, b, case)
+
+
+@pytest.mark.parametrize("batch_first", [False, True])
+def test_efc_refuses_adjacent_batches_of_a_vector(gpu, simple, batch_first):
+    """Catches a vector per batch whose batches, not elements, are adjacent."""
+
+    def epilogue(efc_config, D, bias):
+        columns, batches = (1, 0) if batch_first else (0, 1)
+        value = bias.remap_modes[:, columns, batches].load(via=Transport.TMA)
+        D.store(efc_config.accum() + value)
+
+    batch, n = 4, 128
+    a, b = (ref.make_exact(simple, torch.ones(batch, n, 128).double()) for _ in "ab")
+    d = torch.empty(batch, n, n, device="cuda")
+    bias = torch.zeros(batch, n, device="cuda") if batch_first else torch.zeros(n, batch).cuda()
+    good, bad = (
+        from_dlpack(x, assumed_align=16).mark_layout_dynamic()
+        for x in (bias, bias.mT.contiguous().mT)
+    )
+    if not batch_first:
+        good, bad = bad, good
+    case = efc_cases.Case(epilogue, [d, good], None)
+    run = efc_cases.compile_gemm(make_gemm(gpu, simple, epilogue), a, b, case)
+    run(a, b, case)
+    with pytest.raises(ValueError, match="contiguous along one mode"):
+        run(a, b, efc_cases.Case(epilogue, [d, bad], None))
+
+
+def test_efc_batch_first_matrices(gpu, simple):
+    """Catches a check that takes the wrong modes of a remapped (L, M, N) tensor."""
+
+    def epilogue(efc_config, C, D):
+        D.remap_modes[1, 2, 0].store(efc_config.accum() + C.remap_modes[1, 2, 0].load())
+
+    batch, m, n, k = 3, 257, 160, 128
+    generator = torch.Generator().manual_seed(1)
+    a, b = (torch.randint(-1, 2, (batch, x, k), generator=generator).double() for x in (m, n))
+    c = torch.randint(-9, 9, (batch, m, n), generator=generator).double()
+    d = torch.empty(batch, m, n, device="cuda")
+    operands = [ref.make_exact(simple, x) for x in (a, b)]
+    tensors = [
+        from_dlpack(x, assumed_align=16).mark_layout_dynamic() for x in (c.float().cuda(), d)
+    ]
+    case = efc_cases.Case(epilogue, tensors, None)
+    efc_cases.compile_gemm(make_gemm(gpu, simple, epilogue), *operands, case)(*operands, case)
+    assert torch.equal(d.cpu().double(), a @ b.mT + c)
+
+
 def test_efc_refuses_adjacent_rows(gpu, simple):
     """Catches K = 1 with rows 1 element apart, which TMA would read 16 bytes apart."""
     a, b = ref.make_operand(simple, 128, 128, seed=1), ref.make_operand(simple, 128, 128, seed=2)
     case = efc_cases.store(128, 128, torch.bfloat16, 1.0, 1.0)
     run = efc_cases.compile_gemm(make_gemm(gpu, simple, case.epilogue), a, b, case)
     a, b = (ref.Operand(x.data[:, :1].contiguous(), None) for x in (a, b))
-    with pytest.raises(ValueError, match="stride 1 along both"):
+    with pytest.raises(ValueError, match="contiguous along one mode"):
         run(a, b, case)
 
 

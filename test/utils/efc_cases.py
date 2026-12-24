@@ -52,6 +52,18 @@ class Case:
     check: typing.Callable
 
 
+_ACTIVATIONS = {
+    "identity": lambda x: x,
+    "relu": torch.relu,
+    "leaky_relu": torch.nn.functional.leaky_relu,
+    "tanh": torch.tanh,
+    "sigmoid": torch.sigmoid,
+    "silu": torch.nn.functional.silu,
+    "hardswish": torch.nn.functional.hardswish,
+    "gelu": torch.nn.functional.gelu,
+}
+
+
 def _normal(shape, seed, dtype=torch.float32):
     g = torch.Generator().manual_seed(seed)
     return torch.randn(shape, generator=g, dtype=torch.float32).to(dtype).cuda()
@@ -179,6 +191,23 @@ def swiglu(m, n, dtype, scale, level):
         return _swiglu(x[:, 0::2] * alpha, x[:, 1::2] * alpha)
 
     return Case(epilogue, [d, alpha], lambda p, e: ref.check(d, reference, p, e))
+
+
+def activation(name):
+    """A builder like the cases above, for one built-in activation and FP32 output."""
+
+    def build(m, n, scale, level):
+        def epilogue(efc_config, D, alpha):
+            D.store(getattr(efc_config, name)(efc_config.accum() * alpha))
+
+        def reference(x):
+            # The activations add constants up to 6 to an argument of size |x|.
+            return _ACTIVATIONS[name](x * alpha), (x * alpha).abs() + 1
+
+        d, alpha = _output(m, n, torch.float32), _as_fp32(scale)
+        return Case(epilogue, [d, alpha], lambda p, e: ref.check(d, reference, p, e))
+
+    return build
 
 
 def _swiglu(gate, up):

@@ -155,9 +155,9 @@ def make_operand(fmt: str, rows: int, k: int, seed: int, magnitude: float = 1.0)
     raise ValueError(f"unknown input format {fmt!r}")
 
 
-def make_integers(fmt: str, value: torch.Tensor, dtype=torch.float8_e4m3fn) -> Operand:
-    """Small integers, shape (batch, rows, k), as exact operands with scales of 1 if the
-    format has scales."""
+def make_exact(fmt: str, value: torch.Tensor, dtype=torch.float8_e4m3fn) -> Operand:
+    """Values that ``dtype`` holds, shape (batch, rows, k), as exact operands with
+    scales of 1 if the format has scales."""
     batch, rows, k = value.shape
     ones = torch.full((rows, -(-k // 32)), 127, dtype=torch.uint8)  # E8M0 for 2^0
     scales = pack_scales(ones, torch.float8_e8m0fnu).repeat(batch) if fmt == "mxfp8" else None
