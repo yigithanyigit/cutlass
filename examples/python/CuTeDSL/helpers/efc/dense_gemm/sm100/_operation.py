@@ -53,7 +53,7 @@ from helpers.static_persistent_tile_scheduler import (
     StaticPersistentTileScheduler,
 )
 
-from . import _helpers
+from . import _helpers, _paired
 from .._operation import (
     CompiledGemm,
     _DenseGemmEFCKernelBase,
@@ -3140,7 +3140,15 @@ class DenseGemmEFC:
                 # Wait for accumulator buffer empty
                 #
                 if is_leader_cta:
-                    acc_pipeline.producer_acquire(acc_producer_state)
+                    if cutlass.const_expr(self.use_2cta_instrs):
+                        _paired.wait_for_ctas(
+                            acc_pipeline.sync_object_empty.get_barrier(
+                                acc_producer_state.index
+                            ),
+                            acc_producer_state.phase,
+                        )
+                    else:
+                        acc_pipeline.producer_acquire(acc_producer_state)
 
                 #
                 # Reset the ACCUMULATE field for each tile
@@ -3215,7 +3223,11 @@ class DenseGemmEFC:
             #
             # Wait for accumulator buffer empty
             #
-            acc_pipeline.producer_tail(acc_producer_state)
+            if cutlass.const_expr(self.use_2cta_instrs):
+                if is_leader_cta:
+                    _paired.drain(acc_pipeline, acc_producer_state)
+            else:
+                acc_pipeline.producer_tail(acc_producer_state)
         #
         # Specialized epilogue warps
         #
@@ -3308,6 +3320,8 @@ class DenseGemmEFC:
                 # Wait for accumulator buffer full
                 #
                 acc_pipeline.consumer_wait(acc_consumer_state)
+                if cutlass.const_expr(self.use_2cta_instrs):
+                    _paired.fence_tmem_after_wait()
 
                 # Group together the EPI_M, EPI_M which are starting at group 3.
                 # (T2R, T2R_M, T2R_N, (EPI_M, EPI_M))
@@ -3362,8 +3376,19 @@ class DenseGemmEFC:
                 #
                 # Async arrive accumulator buffer empty
                 #
-                with cute.arch.elect_one():
-                    acc_pipeline.consumer_release(acc_consumer_state)
+                if cutlass.const_expr(self.use_2cta_instrs):
+                    _paired.fence_tmem_reads()
+                    cute.arch.sync_warp()
+                    with cute.arch.elect_one():
+                        _paired.signal_cta(
+                            acc_pipeline.sync_object_empty.get_barrier(
+                                acc_consumer_state.index
+                            ),
+                            acc_pipeline.consumer_mask,
+                        )
+                else:
+                    with cute.arch.elect_one():
+                        acc_pipeline.consumer_release(acc_consumer_state)
                 acc_consumer_state.advance()
 
                 #
@@ -3376,8 +3401,20 @@ class DenseGemmEFC:
             # Dealloc the tensor memory buffer
             #
             tmem.relinquish_alloc_permit()
-            epilogue_sync_barrier.arrive_and_wait()
-            tmem.free(tmem_ptr)
+            if cutlass.const_expr(self.use_2cta_instrs):
+                _paired.fence_tmem_reads()
+                epilogue_sync_barrier.arrive_and_wait()
+                if warp_idx == self.epilogue_warp_id[0]:
+                    _paired.free_tmem(
+                        tmem_ptr,
+                        self.num_tmem_alloc_cols,
+                        storage.tmem_dealloc_mbar.ptr,
+                        cta_rank_in_cluster,
+                        self.arch,
+                    )
+            else:
+                epilogue_sync_barrier.arrive_and_wait()
+                tmem.free(tmem_ptr)
             #
             # Wait for D store complete
             #
