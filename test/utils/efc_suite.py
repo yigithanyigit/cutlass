@@ -782,6 +782,46 @@ def test_efc_loads_of_pieces(gpu, simple, tile, loads, via):
             assert torch.equal(half.cpu().double(), expected[..., 1::2])
 
 
+@pytest.mark.parametrize("output", ["nvfp4", "mxfp8"])
+def test_efc_pieces_with_every_other_output(gpu, simple, tile, output):
+    """Catches scales of a block that another piece computed, and a reduction or a direct
+    store that takes the value of one piece for all columns."""
+    m, n, limits = 515, 1056, (tile[0][1], 3 * tile[0][1])
+
+    def epilogue(efc_config, D, scales, E, C, total, peak):
+        x = efc_config.accum()
+        functions = [lambda: x + C.load(), lambda: x * 2, lambda: x - C.load()]
+        value = efc_config.piecewise(limits, *functions)
+        D.store(value, scales=scales)
+        E.store(value, via=Transport.SYNC_GMEM_STORE)
+        total.remap_modes[:, :, :].reduce(value, op=efc_config.ADD)
+        peak.remap_modes[:, 0, :].reduce(value, op=efc_config.MAX)
+
+    generator = torch.Generator().manual_seed(1)
+    a, b = (torch.randint(-1, 2, (1, x, 32), generator=generator).double() for x in (m, n))
+    product = (a @ b.mT)[0].cuda()
+    c = torch.randint(-9, 9, (m, n), generator=generator).bfloat16().cuda()
+    d, scales = efc_cases.block_scaled_output(m, n, output)
+    e = efc_cases._output(m, n, torch.bfloat16)
+    total, peak = torch.zeros(1, device="cuda"), torch.full((n,), -torch.inf, device="cuda")
+    case = efc_cases.Case(epilogue, [d, scales, e, c, total, peak], None)
+    operands = [ref.make_exact(simple, x) for x in (a, b)]
+    efc_cases.compile_gemm(make_gemm(gpu, simple, epilogue, tile), *operands, case)(*operands, case)
+
+    def reference(x):
+        parts = [x + c.double(), x * 2, x - c.double()]
+        bounds = (0, *limits, n)
+        value = torch.cat([v[:, i:j] for v, i, j in zip(parts, bounds, bounds[1:])], 1)
+        return value, value.abs()
+
+    # Small integers: everything but the block-scaled output is exact.
+    expected = reference(product)[0]
+    assert torch.equal(e.double(), expected)
+    assert total.item() == expected.sum().item()
+    assert torch.equal(peak.double(), expected.amax(0))
+    ref.check_block_scaled(d, scales, 1.0, reference, product, torch.zeros_like(product))
+
+
 @pytest.mark.parametrize(
     "body, message",
     [
