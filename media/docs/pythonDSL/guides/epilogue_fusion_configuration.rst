@@ -336,9 +336,16 @@ Constraints
   even M side with two-CTA instructions. The block-scaled operations use the
   block-scaled instruction's M, a tiler N of 64, 128, 192 or 256, and cluster
   sides of at most 4.
-- The Blackwell RTX operations take the 16-bit and 8-bit floating-point types,
-  one for both operands, contiguous along K, and accumulate in ``Float32``. The
-  MMA tiler is (128, 128), with one-CTA instructions and no cluster.
+- The Blackwell RTX operations take the 16-bit and 8-bit floating-point types
+  and ``Float4E2M1FN``, one for both operands, contiguous along K, and accumulate
+  in ``Float32``. The MMA tiler is (128, 128), with one-CTA instructions and no
+  cluster.
+- ``accum_split(n)`` needs an output N that is a multiple of ``n``, and splits a
+  value once. Where several lanes hold one part (an MMA tiler M of 64 per CTA),
+  that part cannot be reduced.
+- A block-scaled output uses TMA and is not remapped or written from
+  ``accum_split`` parts. On Blackwell data center GPUs an fp4 output needs an
+  MMA tiler M of 128 or 256.
 - ``check_implementable`` reports a configuration the tensors cannot use
   before any compilation.
 
@@ -368,6 +375,9 @@ each with a CPU reference check:
   read-modify-written in place.
 - `scalar_reduction_dense_gemm.py <https://github.com/NVIDIA/cutlass/tree/main/examples/python/CuTeDSL/cute/blackwell/efc/scalar_reduction_dense_gemm.py>`__:
   a sum of squares folded across all tiles with ``reduce``.
+- `nvfp4_dense_gemm.py <https://github.com/NVIDIA/cutlass/tree/main/examples/python/CuTeDSL/cute/blackwell/efc/nvfp4_dense_gemm.py>`__:
+  two NVFP4 GEMMs in a row on B200 or Blackwell RTX, the first one with an NVFP4
+  output.
 - `synthetic_custom_epilogue_dense_gemm.py <https://github.com/NVIDIA/cutlass/tree/main/examples/python/CuTeDSL/cute/blackwell/efc/synthetic_custom_epilogue_dense_gemm.py>`__:
   an epilogue generated over a configurable number of tensors with
   ``create_named_epilogue``.

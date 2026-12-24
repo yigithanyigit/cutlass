@@ -1918,7 +1918,7 @@ Accumulator type compatibility:
 - Contiguous dimension must be 16-byte aligned
 - Block-scaled operations (section 16) narrow the menu: fp8 A/B with E8M0 or fp4 A/B with E4M3
   scales, `Float32` accumulator, MMA tiler M = the block-scaled instruction M
-  (Rubin Bkeep-Breuse doubles it), tile N in `{64, 128, 192, 256}`
+  (Rubin Bkeep-Breuse doubles it), tile N in `{64, 128, 192, 256}`, cluster sides <= 4
 
 ---
 
@@ -2154,6 +2154,7 @@ and example files under
 | `broadcast_custom_epilogue_dense_gemm.py` | Example: broadcasting, mode remapping, transposed tensors, 0-d scalar broadcast, and read-modify-write on remapped tensors |
 | `scalar_reduction_dense_gemm.py` | Example: scalar reduction via `Tensor.reduce` — accumulates sum-of-squares of the GEMM accumulator into a single-element destination on top of any pre-existing content |
 | `activation_custom_epilogue_dense_gemm.py` | Example: Ada FP8-style epilogue with configurable activation functions |
+| `nvfp4_dense_gemm.py` | Example: NVFP4 output that feeds a second GEMM, on B200 and Blackwell RTX |
 | `synthetic_custom_epilogue_dense_gemm.py` | Example: programmatic epilogue with variable read/write tensor counts |
 
 ### EVT-to-EFC bridge (separate subsystem)
