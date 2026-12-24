@@ -182,6 +182,43 @@ class _DenseGemmEFCKernelBase(common_efc.EFC.Kernel):
             self.operation.thr_mma.partition_C(cC_mnl)
         )
 
+    def partition_tile_buffer(self, smem_buffer, axis, thr_copy_t2r, epi_tile):
+        """Partition a per-CTA SMEM buffer that holds one element per
+        coordinate of ``axis`` of the output tile like the accumulator.
+
+        The buffer is viewed as the whole tile, with stride 0 along the other
+        axis, so every fragment position that shares a coordinate of ``axis``
+        aliases one element.
+
+        :param smem_buffer: The buffer, ``mma_tiler[axis]`` elements.
+        :param axis: The output mode it varies along, 0 for M or 1 for N.
+        :return: The ``(T2R, T2R_M, T2R_N, (EPI_M, EPI_N))`` partition.
+        """
+        tile_mn = self.operation.mma_tiler[:2]
+        view = cutlass.cute.make_tensor(
+            smem_buffer.iterator,
+            cutlass.cute.make_layout(tile_mn, stride=(1, 0) if axis == 0 else (0, 1)),
+        )
+        tiled = transform_partitioned_tensor_layout(
+            self.operation.thr_mma.partition_C(view)
+        )
+        partition = thr_copy_t2r.partition_D(cutlass.cute.flat_divide(tiled, epi_tile))
+        return cutlass.cute.group_modes(partition, 3, cutlass.cute.rank(partition))
+
+    def tile_vector(self, view, axis, mma_tile_coord_mnl):
+        """The current output tile's part of a vector along ``axis``.
+
+        :param view: The vector's zero-stride ``(M, N, L)`` view.
+        :return: The ``mma_tiler[axis]`` elements of this tile, and how many of
+            them lie inside the output (more than the tile holds when it is full).
+        """
+        tile = cutlass.cute.local_tile(
+            view, self.operation.mma_tiler[:2], mma_tile_coord_mnl
+        )
+        extent = self.operation.mma_tiler[axis]
+        valid = self.output_shape_mnl[axis] - mma_tile_coord_mnl[axis] * extent
+        return tile[(None, 0) if axis == 0 else (0, None)], valid
+
     # The following functions are executed by the specialized warps for
     # epilogue computation.
 
@@ -270,15 +307,10 @@ class _DenseGemmEFCKernelBase(common_efc.EFC.Kernel):
         # ``Tensor.reduce`` for the cross-warp fold step before
         # one warp emits the global atomic.
         epilogue_context.reduce_smem = {}
-        # SMEM-staged kept-axis fold companions: the per-thread per-subtile
-        # SMEM mirror fragment, the flat SMEM fold buffer, and the kept
-        # extent.  Consumed by ``_emit_axis_reduce_smem`` to fold
-        # cross-thread duplicates in SMEM; the per-CTA GMEM base is
-        # resolved later, in ``reduce_smem_flush``, by slicing the stored
-        # ``local_tile`` with the current ``mma_tile_coord_mnl``.
+        # This thread's view, per subtile, of the SMEM buffer that a
+        # kept-axis reduction folds in; ``reduce_smem_flush`` moves the
+        # result to GMEM.
         epilogue_context.reduce_smem_frag = {}
-        epilogue_context.reduce_smem_buf = {}
-        epilogue_context.reduce_kept_extent = {}
         # Per-target SMEM-staging selector (computed before the subtile
         # loop in ``copy_and_partition``); the dispatch reads it to choose
         # the SMEM fold vs the direct scatter.
@@ -293,8 +325,8 @@ class _DenseGemmEFCKernelBase(common_efc.EFC.Kernel):
             scratch for the warpgroup fold.  Non-scalar (kept-axis)
             destinations expose *both* per-subtile fragments the dispatch
             selector chooses between: the GMEM fragment (direct scatter,
-            ``_emit_axis_reduce``) and the SMEM mirror fragment plus flush
-            handles (SMEM-staged fold, ``_emit_axis_reduce_smem``).  Skips
+            ``_emit_axis_reduce``) and the SMEM mirror fragment
+            (SMEM-staged fold, ``_emit_axis_reduce_smem_fold``).  Skips
             non-reduce tensors.
             """
             if attributes.reduce_op is None:
@@ -325,21 +357,11 @@ class _DenseGemmEFCKernelBase(common_efc.EFC.Kernel):
                 epilogue_context.reduce[tensor_name] = part[
                     (None, None, None, epilogue_context.subtile_idx)
                 ]
-                # SMEM mirror fragment + flush handles.  The mirror has no
-                # Rest dims (the buffer already holds this CTA's tile), so
-                # only EPI_M/EPI_N are grouped and sliced by ``subtile_idx``.
-                smem_part = self.tTR_sReduce_partitioned[tensor_name]
-                smem_part = cutlass.cute.group_modes(
-                    smem_part, 3, cutlass.cute.rank(smem_part)
-                )
-                epilogue_context.reduce_smem_frag[tensor_name] = smem_part[
-                    (None, None, None, epilogue_context.subtile_idx)
-                ]
-                epilogue_context.reduce_smem_buf[tensor_name] = self.smem_reduce[
-                    tensor_name
-                ]
-                epilogue_context.reduce_kept_extent[tensor_name] = (
-                    self.reduce_kept_extent[tensor_name]
+                # SMEM mirror fragment + flush handles.
+                epilogue_context.reduce_smem_frag[tensor_name] = (
+                    self.tTR_sReduce_partitioned[tensor_name][
+                        (None, None, None, epilogue_context.subtile_idx)
+                    ]
                 )
                 epilogue_context.reduce_use_smem[tensor_name] = self.reduce_use_smem[
                     tensor_name
@@ -352,6 +374,12 @@ class _DenseGemmEFCKernelBase(common_efc.EFC.Kernel):
                 )
 
         self.efc.foreach_remapped_tensor(reduce_destination_setup)
+        # Scalar reductions already emitted for this subtile, by destination.
+        epilogue_context.reduced = set()
+        if epilogue_context.reduce:
+            epilogue_context.in_bounds = self.direct_subtile_predicate(
+                epilogue_context.mma_tile_coord_mnl, epilogue_context.subtile_idx, 1
+            )
 
         def broadcast_degenerate_tensor_load(tensor_name, attributes):
             """Create the SSA Tensor for the degenerate tensor broadcast
@@ -463,7 +491,7 @@ class _DenseGemmEFCKernelBase(common_efc.EFC.Kernel):
                 # destination's dtype (see ``Tensor.reduce``).
                 self.parameter[tensor_name].element_type,
                 self.smem_reduce[tensor_name],
-                self.reduce_kept_extent[tensor_name],
+                self.operation.reduce_fold_extent(attributes),
                 barrier,
                 len(epi_warp_id),
                 epi_warp_id[0],
@@ -479,12 +507,8 @@ class _DenseGemmEFCKernelBase(common_efc.EFC.Kernel):
         (all folds done) and after (a persistent CTA can re-init for its
         next tile).
 
-        ``mma_tile_coord_mnl`` selects this CTA's current output tile.
-        Slicing the stored per-CTA ``local_tile`` by it offsets the
-        iterator to the tile's kept-axis base (folded axes carry stride
-        0), so a persistent CTA flushes each visited tile to its own
-        slice of the destination vector rather than always to ``[0,
-        kept_extent)``.
+        ``mma_tile_coord_mnl`` selects this CTA's current output tile, and so
+        the slice of the destination vector it flushes to.
         """
         epi_warp_id = self.operation.epilogue_warp_id
 
@@ -493,18 +517,20 @@ class _DenseGemmEFCKernelBase(common_efc.EFC.Kernel):
                 return
             if not self.reduce_use_smem[tensor_name]:
                 return
-            # This CTA's kept-axis base for the current tile.
-            gmem_base = self.reduce_gReduce_mnl[tensor_name][
-                (None, None, *mma_tile_coord_mnl)
-            ].iterator
+            vector, valid = self.tile_vector(
+                self.parameter[tensor_name],
+                attributes.kept_tile_axis,
+                mma_tile_coord_mnl,
+            )
             common_efc._tensor._emit_axis_reduce_smem_flush(
                 attributes.reduce_op,
                 # Destination dtype, matching the fold buffer and the
                 # global atomic (see ``Tensor.reduce``).
                 self.parameter[tensor_name].element_type,
                 self.smem_reduce[tensor_name],
-                gmem_base,
-                self.reduce_kept_extent[tensor_name],
+                vector,
+                valid,
+                self.operation.reduce_fold_extent(attributes),
                 barrier,
                 len(epi_warp_id),
                 epi_warp_id[0],

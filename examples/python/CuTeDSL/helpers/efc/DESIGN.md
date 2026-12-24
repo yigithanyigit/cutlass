@@ -579,6 +579,33 @@ for subtile_idx in range(subtile_cnt):
     6. TMA store from SMEM to GMEM (S2G)
 ```
 
+### Synchronization
+
+Every wait, release and buffer reuse of the SM100 kernel, and why it is safe.
+"Joined" means that a barrier orders the accesses of every thread involved.
+Update this list together with the code.
+
+| Data | Writer -> reader | Read after | Reused or released after |
+|------|------------------|------------|--------------------------|
+| Barriers of all pipelines | warp 0 -> all warps | `pipeline_init_arrive`, `pipeline_init_wait` across the cluster | - |
+| TMEM base address in SMEM | allocator warp -> MMA and epilogue warps | `tmem.wait_for_alloc` | written once |
+| A/B stage (and SFA/SFB) in SMEM | TMA -> MMA warp | `ab_consumer` full barrier, which counts the bytes | `handle.release()`, a `tcgen05.commit`: it arrives only after the tensor core has finished the copies and multiplies issued before it |
+| Scale slots past K in SMEM | MMA warp zeroes -> `tcgen05.cp` | all 32 lanes store, fence to the async proxy, then `sync_warp()`; one lane issues the copy | with their A/B stage, which this CTA pair owns: its full barrier covers both CTAs' loads |
+| SFA/SFB in TMEM | `tcgen05.cp` -> `tcgen05.mma` | one thread issues both and the tensor core runs them in order | the same order: the next K tile's copy follows this tile's multiply |
+| Accumulator stage in TMEM | MMA -> epilogue warps | `acc_pipeline.consumer_wait`, after a `tcgen05.commit` | every epilogue thread runs `fence_view_async_tmem_load()`, then joins `epilogue_sync_barrier`; then one lane per warp arrives in `consumer_release` |
+| Accumulator registers | `tcgen05.ld` -> epilogue | `fence_view_async_tmem_load()`: the load is asynchronous | the next subtile's load, after the epilogue |
+| Staged read in SMEM | load warp (TMA, `cp.async`) -> epilogue warps | `c_pipeline.consumer_wait`, which counts the TMA bytes and one arrival per `cp.async` thread | `sync_warp()`, then `consumer_release`: one lane arrives for its warp, so every lane must have finished its loads |
+| Written stage in SMEM | epilogue warps -> TMA | fence to the async proxy, then `epilogue_sync_barrier`; one warp issues the store | `d_pipeline.producer_acquire` waits until at most `num_d_stage - 1` stores are pending, then a second barrier lets the other warps go on |
+| Scalar reduce slots in SMEM | lane 0 of each warp -> warp 0 | a barrier inside `reduce` | the barrier at the end of the subtile, or an extra one before a second `reduce` on the same destination in one subtile |
+| Kept-axis fold buffer in SMEM | atomics -> flush | the barrier that starts the flush | the barrier that ends the flush; the next tile's `reduce_smem_init` clears the buffer and ends with a barrier too |
+| Accumulator allocation in TMEM | - | - | `tmem.free`: every epilogue warp has waited for the MMA warp's last tile and joined `epilogue_sync_barrier`; with a two-CTA MMA it waits for the peer CTA on `tmem_dealloc_mbar` |
+
+Each pipeline's producer also drains it (`producer_tail`) before its warp exits.
+
+The user cannot create a race inside one destination: a tensor that is both
+loaded and reduced is rejected, and so is a reduced `accum_split` part that
+several lanes hold a copy of.
+
 ---
 
 ## 6. Warp Specialization Model
@@ -1186,6 +1213,14 @@ drains each to its own kept coordinates rather than always to
 `[0, kept_extent)`.  A distributed-SMEM (cluster) fold tier — folding
 across the CTAs of a cluster before the global flush — is left as future
 work.
+
+### Partial Tiles
+
+The last tile along M or N usually extends past the output.  Its extra
+elements hold whatever the MMA made of padded operands, so
+`Tensor.reduce` first replaces them by the op's identity
+(`_mask_out_of_bounds`), and neither emitter writes a kept coordinate
+that lies past the output.
 
 ### Constraints
 

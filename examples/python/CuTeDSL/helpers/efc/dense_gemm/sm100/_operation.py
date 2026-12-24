@@ -368,12 +368,10 @@ class _DenseGemmEFCJIT(common_efc.EFC.JIT):
         # multiply by a pipeline stage count -- see
         # ``compute_stages`` for how it folds into the budget.
         self.smem_size_of_reduce_tensors = 0
-        self.tensor_dtype = {}
 
         def f(tensor, tensor_name, attributes):
-            # It does not seem that the tma_tensor and tma_atom carry over
-            # the element type, so, store it here for later use.
-            self.tensor_dtype[tensor_name] = tensor.element_type
+            if not attributes.is_staged:
+                return
 
             smem_size_in_bytes_of_a_pipeline_stage = cutlass.cute.size_in_bytes(
                 tensor.element_type,
@@ -456,8 +454,7 @@ class _DenseGemmEFCJIT(common_efc.EFC.JIT):
         self.smem_layout_staged_written = {}
 
         def f(tensor, tensor_name, attributes):
-            if attributes.is_direct:
-                # Direct (sync register<->GMEM) tensors do not stage through SMEM.
+            if not attributes.is_staged:
                 return
             log(f"JIT.smem_layout {tensor_name} = {tensor!s}")
             ref_tensor = self.get_argument_or_remapped_tensor(tensor_name)
@@ -529,6 +526,8 @@ class _DenseGemmEFCJIT(common_efc.EFC.JIT):
                     self.gmem_tensor_read[tensor_name] = tensor
                 if attributes.is_written:
                     self.gmem_tensor_written[tensor_name] = tensor
+                return
+            if not attributes.is_staged:
                 return
             if attributes.transport is Transport.ASYNC_GMEM_LOAD:
                 # ``ASYNC_GMEM_LOAD`` reads are SMEM-staged like TMA
@@ -1069,10 +1068,11 @@ class _DenseGemmEFCKernel(_DenseGemmEFCKernelBase):
 
         # Per-thread per-subtile coordinates of the output tile, congruent
         # to the direct partitions above, to predicate the direct GMEM
-        # accesses of partial tiles.
+        # accesses and the reductions of partial tiles.
         self.tTR_cC_direct_partitioned = None
         if any(
-            attributes.is_tensor and attributes.is_direct
+            attributes.is_tensor
+            and (attributes.is_direct or attributes.reduce_op is not None)
             for attributes in self.efc.parameter_attributes.values()
         ):
             cC_epi = cute.flat_divide(self.tCcC, epi_tile)
@@ -1094,14 +1094,10 @@ class _DenseGemmEFCKernel(_DenseGemmEFCKernelBase):
         # ``epilogue_gmem_copy_and_partition_non_tma``.
         self.tTR_gReduce_partitioned = {}
         # SMEM-fold companions (kept-axis reduce): the per-thread SMEM
-        # mirror fragment, the per-CTA destination tile (keeping the
-        # ``(RestM, RestN, RestL)`` modes so the flush can slice this
-        # CTA's kept-axis base by ``mma_tile_coord_mnl``), and the kept
-        # extent -- used by the SMEM-staged emit (fold in SMEM, then one
-        # global atomic per kept coordinate during the cooperative flush).
+        # mirror fragment -- used by the SMEM-staged emit (fold in SMEM,
+        # then one global atomic per kept coordinate during the cooperative
+        # flush).
         self.tTR_sReduce_partitioned = {}
-        self.reduce_gReduce_mnl = {}
-        self.reduce_kept_extent = {}
         # Per-target selector (computed here, before the subtile loop, so
         # the init/flush hooks and the per-subtile fold dispatch all agree):
         # stage the fold through SMEM only when it lowers the global-atomic
@@ -1140,36 +1136,15 @@ class _DenseGemmEFCKernel(_DenseGemmEFCKernelBase):
                 f"self.tTR_gReduce_partitioned[{tensor_name}] = "
                 f"{self.tTR_gReduce_partitioned[tensor_name]!s}"
             )
-            # SMEM mirror: the same per-CTA zero-stride tile layout backed
-            # by the kept-extent SMEM scratch, partitioned through the same
-            # ``partition_C`` -> ``flat_divide`` -> ``partition_D`` chain.
-            # The buffer already represents this CTA's tile, so there are
-            # no loop/Rest dims (no ``local_tile`` and no ``mma_tile_coord``
-            # slice).  Atomics into this fragment fold the cross-thread
+            # SMEM mirror.  Atomics into this fragment fold the cross-thread
             # duplicates in SMEM via the same zero-stride aliasing.
-            cta_tile_layout = gReduce_mnl[(None, None, 0, 0, 0)].layout
-            sReduce_tile = cutlass.cute.make_tensor(
-                self.smem_reduce[tensor_name].iterator, cta_tile_layout
+            # (T2R, T2R_M, T2R_N, (EPI_M, EPI_N))
+            self.tTR_sReduce_partitioned[tensor_name] = self.partition_tile_buffer(
+                self.smem_reduce[tensor_name],
+                attributes.kept_tile_axis,
+                thr_copy_t2r,
+                epi_tile,
             )
-            tCsReduce = transform_partitioned_tensor_layout(
-                self.operation.thr_mma.partition_C(sReduce_tile)
-            )
-            sReduce_epi = cutlass.cute.flat_divide(tCsReduce, epi_tile)
-            self.tTR_sReduce_partitioned[tensor_name] = thr_copy_t2r.partition_D(
-                sReduce_epi
-            )
-            # Cooperative init/flush handles.  Keep the full per-CTA tile
-            # (with the ``(RestM, RestN, RestL)`` loop modes) so the flush
-            # can slice this CTA's tile by ``mma_tile_coord_mnl`` and read
-            # its kept-axis base: with the persistent scheduler a single
-            # CTA visits several output tiles, so the destination base is
-            # ``view.iterator + (tile offset)``, *not* the whole-vector
-            # base -- using the latter sends every kept-axis tile to
-            # columns ``[0, kept_extent)`` and drops the rest.  The kept
-            # extent is the per-CTA tile's cosize (folded axes carry
-            # stride 0, so the tile spans exactly the kept coordinates).
-            self.reduce_gReduce_mnl[tensor_name] = gReduce_mnl
-            self.reduce_kept_extent[tensor_name] = cutlass.cute.cosize(cta_tile_layout)
             # Selector: the direct scatter emits ``distinct_offsets`` global
             # atomics per thread (so ``distinct_offsets * epilogue_threads``
             # across the warpgroup); the SMEM-staged path flushes only
@@ -1178,14 +1153,13 @@ class _DenseGemmEFCKernel(_DenseGemmEFCKernelBase):
             # distinct-offset count comes from a per-subtile slice of the
             # SMEM mirror -- its layout is the same for every subtile.
             num_epi_threads = len(self.operation.epilogue_warp_id) * 32
-            smem_frag0 = cutlass.cute.group_modes(
-                self.tTR_sReduce_partitioned[tensor_name],
-                3,
-                cutlass.cute.rank(self.tTR_sReduce_partitioned[tensor_name]),
-            )[(None, None, None, 0)]
+            smem_frag0 = self.tTR_sReduce_partitioned[tensor_name][
+                (None, None, None, 0)
+            ]
             distinct = common_efc._tensor._count_distinct_offsets(smem_frag0)
             self.reduce_use_smem[tensor_name] = (
-                distinct * num_epi_threads > self.reduce_kept_extent[tensor_name]
+                distinct * num_epi_threads
+                > self.operation.reduce_fold_extent(attributes)
             )
             log(
                 f"Kernel.copy_and_partition_supplemental_rmem_tensors reduce SMEM: "
@@ -2276,6 +2250,8 @@ class DenseGemmEFC:
             cute.arch.fence_proxy("async.shared", space="cluster")
         else:
             cute.arch.fence_proxy("async.shared", space="cta")
+        # One lane issues the copies, so it waits for every lane's stores.
+        cute.arch.sync_warp()
 
     def _mainloop_s2t_copies(self, stage_idx, sfa_s2t_bundle, sfb_s2t_bundle):
         """Stage one pipeline stage's SFA/SFB from SMEM into TMEM."""
@@ -3115,6 +3091,9 @@ class DenseGemmEFC:
                         space="cta",
                     )
                     if cutlass.const_expr(self.efc.kernel.smem_read):
+                        # One lane releases the stage for the whole warp, so
+                        # it waits for every lane's loads.
+                        cute.arch.sync_warp()
                         c_pipeline.consumer_release(c_pipeline_consumer_state)
                         mark_mlir("cpasync cons: released")
 
@@ -3149,6 +3128,8 @@ class DenseGemmEFC:
                     # ``.load()`` so ``Configuration.accum_split`` can take a
                     # strided view of it in layout space.
                     epilogue_context.acc_frag = retile_t2r_fragment(tTR_rAcc)
+                    # The registers hold the accumulator only after this wait.
+                    cute.arch.fence_view_async_tmem_load()
                     epilogue_context.accum_split_across_lanes = (
                         self.efc.kernel.accum_split_across_lanes
                     )
@@ -3347,19 +3328,11 @@ class DenseGemmEFC:
         The kernel's buffer view is the ``mma_tiler`` output tile with the
         folded axes zero-strided, so its cosize is exactly the kept axis's
         tile extent -- also under 2-CTA MMA, where the tile is the whole
-        (2m, n) instruction tile.  The kept axis is recorded in the remap
-        subscript at ``ParameterAnalysis`` time
-        (``attributes.reduce_kept_axes``, output-mode indices; batch modes
-        do not contribute to the tile).  The planner's SMEM budget
+        (2m, n) instruction tile.  The planner's SMEM budget
         (``compute_stages``) and the allocator (``allocate_smem``) must
         agree on this size, so both call this single helper.
         """
-        kept_tile_axes = [a for a in attributes.reduce_kept_axes if a in (0, 1)]
-        assert len(kept_tile_axes) == 1, (
-            "kept-axis reduce expects exactly one within-tile kept axis, "
-            f"got {attributes.reduce_kept_axes}"
-        )
-        return self.mma_tiler[kept_tile_axes[0]]
+        return self.mma_tiler[attributes.kept_tile_axis]
 
     def compute_stages(self) -> None:
         """Compute and set the number of stages for A/B/C/D operands.
@@ -3407,8 +3380,8 @@ class DenseGemmEFC:
         # Contribution from the tensors loaded in the EFC.
         c_bytes_per_stage = self.efc.jit.smem_size_in_bytes_of_read_tensors()
         c_bytes = c_bytes_per_stage * self.num_c_stage
-        # Contribution from the tensors stored in the EFC. There is at least 1
-        # written tensor, so the following is strictly positive.
+        # Contribution from the tensors stored in the EFC, zero when the
+        # epilogue warps store them all directly.
         d_bytes_per_stage = self.efc.jit.smem_size_in_bytes_of_written_tensors()
         d_bytes = d_bytes_per_stage * self.num_d_stage
         # Fixed SMEM scratch for ``Tensor.reduce`` destinations,
@@ -3428,11 +3401,13 @@ class DenseGemmEFC:
         # Refine epilogue stages:
         # Calculate remaining smem after allocating for A/B stages and reserved bytes.
         # Add remaining unused smem to epilogue.
-        self.num_d_stage += (
-            self.smem_capacity
-            - self.occupancy * ab_bytes_per_stage * self.num_ab_stage
-            - self.occupancy * (mbar_helpers_bytes + c_bytes + d_bytes + reduce_bytes)
-        ) // (self.occupancy * d_bytes_per_stage)
+        if d_bytes_per_stage > 0:
+            self.num_d_stage += (
+                self.smem_capacity
+                - self.occupancy * ab_bytes_per_stage * self.num_ab_stage
+                - self.occupancy
+                * (mbar_helpers_bytes + c_bytes + d_bytes + reduce_bytes)
+            ) // (self.occupancy * d_bytes_per_stage)
         log(f"{common_efc.TAB}new {self.num_d_stage = }")
 
     @staticmethod

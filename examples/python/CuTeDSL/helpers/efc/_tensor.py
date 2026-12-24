@@ -356,6 +356,24 @@ def _emit_warpgroup_reduce(
         _op_atomic(op, dtype, dest_iter, result)
 
 
+@cute.jit
+def _mask_out_of_bounds(value, in_bounds, identity):
+    """Replace the elements of a partial tile that lie outside the output by
+    the reduction's identity, so they do not contribute.
+
+    ``value`` may be an ``accum_split`` part, whose element ``i`` comes from
+    column ``i * num_parts`` of the fragment and its neighbours."""
+    frag = cute.make_rmem_tensor(value.shape, value.dtype)
+    frag.store(value)
+    flat = cute.group_modes(frag, 0, cute.rank(frag))
+    flags = cute.group_modes(in_bounds, 0, cute.rank(in_bounds))
+    num_parts = cute.size(flags) // cute.size(flat)
+    for i in cutlass_dsl.range_constexpr(cute.size(flat)):
+        if not flags[i * num_parts]:
+            flat[i] = identity
+    return frag.load()
+
+
 def _count_distinct_offsets(frag):
     """Number of distinct destination offsets in a per-thread reduce
     fragment -- i.e. the global atomics ``_emit_axis_reduce`` emits per
@@ -372,8 +390,31 @@ def _count_distinct_offsets(frag):
     return len(offsets)
 
 
+def _fold_by_destination(value, op, smem_frag):
+    """Fold in registers the elements of ``value`` that share a destination.
+
+    ``smem_frag`` is the thread's view of the per-tile buffer: positions that
+    differ only in a folded axis have the same, compile-time, offset in it.
+    Returns ``(position, offset, partial)`` per distinct offset, where
+    ``position`` is one of the fragment positions folded into ``partial``.
+    """
+    frag = cute.make_rmem_tensor(smem_frag.shape, value.dtype)
+    frag.store(value)
+    frag = cute.group_modes(frag, 0, cute.rank(frag))
+    smem_flat = cute.group_modes(smem_frag, 0, cute.rank(smem_frag))
+    folds = {}
+    for i in range(cute.size(smem_flat)):
+        offset = int(cute.crd2idx(i, smem_flat.layout))
+        if offset in folds:
+            position, partial = folds[offset]
+            folds[offset] = position, _op_combine(op, value.dtype, partial, frag[i])
+        else:
+            folds[offset] = i, frag[i]
+    return [(position, offset, partial) for offset, (position, partial) in folds.items()]
+
+
 @cute.jit
-def _emit_axis_reduce(value, op, dest):
+def _emit_axis_reduce(value, op, dest, smem_frag, in_bounds):
     """Emit a non-scalar (row / column) reduction by folding each
     thread's fragment in registers first, then atomic-combining one
     partial per distinct destination address into the partitioned
@@ -409,36 +450,16 @@ def _emit_axis_reduce(value, op, dest):
     the unrolled fold/scatter in this lexical body; ``Tensor.reduce``
     runs at plain Python time and cannot host it directly.
     """
-    dtype = value.dtype
-    # Materialize the fragment expression into a register tensor so each
-    # position can be paired with its destination offset.
-    frag = cute.make_rmem_tensor(dest.shape, dtype)
-    frag.store(value)
-    frag_flat = cute.group_modes(frag, 0, cute.rank(frag))
     dest_flat = cute.group_modes(dest, 0, cute.rank(dest))
-    # Group fragment positions by their destination offset.
-    # ``range_constexpr`` unrolls in Python, so ``i`` is a compile-time
-    # constant and ``crd2idx`` folds to a constant offset -- the grouping
-    # is a trace-time dict, not a loop-carried IR value.  A plain
-    # ``range`` here would instead lower to a dynamic ``scf.for`` (making
-    # the offset dynamic and the dict a structure-changing loop carry).
-    # The zero-stride aliasing lives in ``dest``'s layout, so positions
-    # differing only in a folded axis share an offset.
-    groups = {}  # static destination offset -> fragment positions
-    for i in cutlass_dsl.range_constexpr(cute.size(dest_flat)):
-        groups.setdefault(int(cute.crd2idx(i, dest_flat.layout)), []).append(i)
-    # One register-folded atomic per distinct offset: folding the clump
-    # of same-address positions here replaces that many same-address
-    # atomics with a single combined one.
-    items = list(groups.items())
-    for g in cutlass_dsl.range_constexpr(len(items)):
-        offset, positions = items[g]
-        partial = frag_flat[positions[0]]
-        for p in cutlass_dsl.range_constexpr(len(positions) - 1):
-            partial = _op_combine(op, dtype, partial, frag_flat[positions[p + 1]])
+    flags = cute.group_modes(in_bounds, 0, cute.rank(in_bounds))
+    folds = _fold_by_destination(value, op, smem_frag)
+    for g in cutlass_dsl.range_constexpr(len(folds)):
+        position, _, partial = folds[g]
         # The atomic needs the element's *address*, so offset the base
-        # iterator by the (compile-time) layout offset for this group.
-        _op_atomic(op, dtype, dest_flat.iterator + offset, partial)
+        # iterator by the layout offset of this group.
+        if flags[position]:
+            offset = cute.crd2idx(position, dest_flat.layout)
+            _op_atomic(op, value.dtype, dest_flat.iterator + offset, partial)
 
 
 @cute.jit
@@ -493,21 +514,9 @@ def _emit_axis_reduce_smem_fold(value, op, smem_frag):
     are associative, so successive subtiles simply accumulate.  The init
     fence precedes the first fold and the flush fence follows the last.
     """
-    dtype = value.dtype
-    frag = cute.make_rmem_tensor(smem_frag.shape, dtype)
-    frag.store(value)
-    frag_flat = cute.group_modes(frag, 0, cute.rank(frag))
-    smem_flat = cute.group_modes(smem_frag, 0, cute.rank(smem_frag))
-    groups = {}
-    for j in cutlass_dsl.range_constexpr(cute.size(smem_flat)):
-        groups.setdefault(int(cute.crd2idx(j, smem_flat.layout)), []).append(j)
-    items = list(groups.items())
-    for g in cutlass_dsl.range_constexpr(len(items)):
-        offset, positions = items[g]
-        partial = frag_flat[positions[0]]
-        for p in cutlass_dsl.range_constexpr(len(positions) - 1):
-            partial = _op_combine(op, dtype, partial, frag_flat[positions[p + 1]])
-        _op_atomic(op, dtype, smem_flat.iterator + offset, partial)
+    iterator = cute.group_modes(smem_frag, 0, cute.rank(smem_frag)).iterator
+    for _, offset, partial in _fold_by_destination(value, op, smem_frag):
+        _op_atomic(op, value.dtype, iterator + offset, partial)
 
 
 @cute.jit
@@ -515,16 +524,16 @@ def _emit_axis_reduce_smem_flush(
     op,
     dtype,
     smem_buf,
-    gmem_base,
+    vector,
+    valid,
     kept_extent,
     barrier,
     num_epi_warps,
     first_epi_warp_id,
 ):
     """Fence after the last subtile's fold, flush the accumulated SMEM
-    buffer to global memory (one global atomic per kept coordinate,
-    combined onto the destination's existing content; the kept axis is
-    stride-1 contiguous, so coordinate ``k`` lives at ``gmem_base + k``),
+    buffer to global memory (one global atomic per kept coordinate inside
+    the output, combined onto the destination's existing content),
     then fence so a persistent CTA can re-init the buffer for its next
     output tile without racing this flush's reads."""
     barrier.arrive_and_wait()
@@ -533,8 +542,9 @@ def _emit_axis_reduce_smem_flush(
     )
     for s in cutlass_dsl.range_constexpr(n_stripes):
         slot = epi_tidx + s * num_epi_threads
-        if slot < kept_extent:
-            _op_atomic(op, dtype, gmem_base + slot, smem_buf[slot])
+        if slot < kept_extent and slot < valid:
+            dest_iter = vector.iterator + cute.crd2idx(slot, vector.layout)
+            _op_atomic(op, dtype, dest_iter, smem_buf[slot])
     barrier.arrive_and_wait()
 
 
@@ -734,6 +744,8 @@ class Tensor:
         # to the ``degenerate_to_scalar`` case (all-``:`` remap
         # subscript); see DESIGN.md "Scalar Reduction".
         reduce_op: typing.Any = None
+        # True if ``reduce`` folds an ``accum_split`` part.
+        reduces_split_part: bool = False
 
         @property
         def is_direct(self) -> bool:
@@ -746,6 +758,12 @@ class Tensor:
                 Transport.SYNC_GMEM_LOAD,
                 Transport.SYNC_GMEM_STORE,
             )
+
+        @property
+        def is_staged(self) -> bool:
+            """Whether subtiles of this tensor pass through SMEM on their way
+            from or to GMEM.  A reduction writes GMEM with atomics instead."""
+            return not self.is_direct and self.reduce_op is None
 
         @property
         def reduce_folded_axes(self) -> tuple:
@@ -782,6 +800,14 @@ class Tensor:
             if self.source_mode_map is None:
                 return ()
             return tuple(i for i, v in enumerate(self.source_mode_map) if v is not True)
+
+        @property
+        def kept_tile_axis(self) -> int | None:
+            """The one axis of the output tile, 0 for M or 1 for N, that a
+            remapped tensor varies along; None when it varies along both or
+            neither."""
+            axes = [axis for axis in self.reduce_kept_axes if axis in (0, 1)]
+            return axes[0] if len(axes) == 1 else None
 
     def __init__(
         self,
@@ -1108,6 +1134,14 @@ class Tensor:
                         f"scalar (all-':') destination supports a split "
                         f"value."
                     )
+                if (
+                    self.attributes.kept_tile_axis is None
+                    and not self.attributes.degenerate_to_scalar
+                ):
+                    raise ValueError(
+                        f"Tensor.reduce() on '{self.name}' must fold everything "
+                        f"or keep exactly one of the output's M and N modes."
+                    )
                 # Multiple reduce calls onto the same destination must
                 # agree on the operation: there is one atomic op type
                 # per destination address, not one per call site.
@@ -1123,6 +1157,8 @@ class Tensor:
                     )
                 self.attributes.is_written = True
                 self.attributes.reduce_op = op
+                if split_factor_of(value) is not None:
+                    self.attributes.reduces_split_part = True
                 # Catch ``load()`` then ``reduce()`` on the same
                 # destination (and, via the mirror in ``Tensor.load``,
                 # the opposite ordering too) -- the cross-CTA atomic
@@ -1148,9 +1184,23 @@ class Tensor:
                         f"destinations are supported (the fold and the "
                         f"cross-CTA atomic run in the destination dtype)."
                     )
+                if self.attributes.reduces_split_part and ctx.accum_split_across_lanes:
+                    raise ValueError(
+                        f"Tensor.reduce() on '{self.name}' folds an accum_split "
+                        f"part that several lanes hold a copy of, which would "
+                        f"count it more than once; use an output that is "
+                        f"contiguous along N."
+                    )
                 if value.dtype is not dest_dtype:
                     value = value.to(dest_dtype)
+                value = _mask_out_of_bounds(
+                    value, ctx.in_bounds, _op_identity(op, dest_dtype)
+                )
                 if self.attributes.degenerate_to_scalar:
+                    if self.name in ctx.reduced:
+                        # The previous fold may still read its scratch slots.
+                        ctx.reduce_barrier.arrive_and_wait()
+                    ctx.reduced.add(self.name)
                     # Scalar destination: warpgroup-wide fold to one
                     # value, then a single cross-CTA atomic.  The
                     # epilogue warpgroup may start at any warp-aligned
@@ -1183,7 +1233,13 @@ class Tensor:
                             value, op, ctx.reduce_smem_frag[self.name]
                         )
                     else:
-                        _emit_axis_reduce(value, op, ctx.reduce[self.name])
+                        _emit_axis_reduce(
+                            value,
+                            op,
+                            ctx.reduce[self.name],
+                            ctx.reduce_smem_frag[self.name],
+                            ctx.in_bounds,
+                        )
 
             case Phase.PyTorchEvaluation:
                 # Compose the reduced ``value`` on top of the
