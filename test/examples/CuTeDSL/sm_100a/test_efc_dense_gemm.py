@@ -32,7 +32,7 @@ import torch
 import efc_cases
 import efc_reference as ref
 from efc_suite import *  # noqa: F403 -- the suite's tests run in this module
-from efc_suite import make_gemm
+from efc_suite import make_case, make_gemm, run_and_check
 from helpers.efc.dense_gemm.sm100 import DenseGemmEFC, DenseGemmEFCBlockScaled
 
 OPERATIONS = {
@@ -49,6 +49,27 @@ TILES = [
     ((256, 192), True, (2, 1)),
     ((256, 256), True, (2, 2)),
 ]
+
+
+@pytest.mark.parametrize("half", [((64, 128), False, (1, 1)), ((128, 128), True, (2, 1))])
+@pytest.mark.parametrize("name", [*efc_cases.CASES, *efc_cases.QUANTIZED_CASES])
+def test_efc_half_tiles(gpu, simple, half, name):
+    """Catches a layout that only 64 rows per CTA have: rows spread over lanes, or an
+    epilogue tile of separate columns."""
+    if name not in efc_cases.QUANTIZED_CASES:
+        outputs = [torch.bfloat16, torch.float32]
+    elif half[1] or name == "quantized_and_transposed":
+        outputs = ["nvfp4", "mxfp8"]
+    else:
+        # Four lanes share the columns of a row, and no lane has the two of an fp4 byte.
+        # A wide output with contiguous columns makes the lanes load whole rows.
+        outputs = ["mxfp8"] if name != "quantized_twice" else []
+        with pytest.raises(ValueError, match="two elements per byte"):
+            run_and_check(gpu, simple, make_case(name, "nvfp4"), (128, 128, 128), half)
+    for output in outputs:
+        run = None
+        for mnk in [(4, 128, 128), (260, 1056, 160), (4096, 4096, 256)]:
+            run = run_and_check(gpu, simple, make_case(name, output), mnk, half, run)
 
 
 def test_efc_refuses_to_reduce_a_split_part_of_other_lanes(gpu):

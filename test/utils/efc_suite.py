@@ -34,6 +34,7 @@ two-CTA MMA, cluster).
 """
 
 import dataclasses
+import itertools
 
 import pytest
 import torch
@@ -91,7 +92,7 @@ def make_gemm(gpu, fmt, epilogue, tile=None):
     )
 
 
-def _run_and_check(gpu, fmt, case_of, mnk, tile=None, run=None, magnitude=1.0, level=1.0):
+def run_and_check(gpu, fmt, case_of, mnk, tile=None, run=None, magnitude=1.0, level=1.0):
     """Launch one case, compile it first unless ``run`` is given, and check it in fp64.
 
     ``magnitude`` moves the operands, ``level`` is the size of the scaled accumulator."""
@@ -108,8 +109,9 @@ def _run_and_check(gpu, fmt, case_of, mnk, tile=None, run=None, magnitude=1.0, l
     return run
 
 
-def _case(name, dtype, **options):
-    return lambda m, n, *scales: efc_cases.CASES[name](m, n, dtype, *scales, **options)
+def make_case(name, dtype, **options):
+    cases = efc_cases.CASES | efc_cases.QUANTIZED_CASES
+    return lambda m, n, *scales: cases[name](m, n, dtype, *scales, **options)
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
@@ -118,7 +120,7 @@ def test_efc_matches_fp64(gpu, fmt, name, dtype):
     """One compiled kernel gives the fp64 result, rounded once, at every size."""
     run = None
     for mnk in SIZES:
-        run = _run_and_check(gpu, fmt, _case(name, dtype), mnk, run=run)
+        run = run_and_check(gpu, fmt, make_case(name, dtype), mnk, run=run)
 
 
 @pytest.mark.parametrize("name", efc_cases.CASES)
@@ -127,7 +129,7 @@ def test_efc_tiles(gpu, fmt, name, other_tile):
     another tile shape has.  The last size gives each CTA at least three tiles."""
     run = None
     for mnk in [(1, 128, 128), (257, 1056, 160), (4095, 4064, 480)]:
-        run = _run_and_check(gpu, fmt, _case(name, torch.bfloat16), mnk, other_tile, run)
+        run = run_and_check(gpu, fmt, make_case(name, torch.bfloat16), mnk, other_tile, run)
 
 
 @pytest.mark.parametrize(
@@ -139,22 +141,24 @@ def test_efc_vector_transports(gpu, simple, via, tile):
     The other tests load vectors with the default, TILE_GMEM_LOAD."""
     run = None
     for mnk in SIZES:
-        run = _run_and_check(gpu, simple, _case("vectors", torch.bfloat16, via=via), mnk, tile, run)
+        run = run_and_check(
+            gpu, simple, make_case("vectors", torch.bfloat16, via=via), mnk, tile, run
+        )
 
 
 @pytest.mark.parametrize("dtype", DTYPES)
 @pytest.mark.parametrize("name", efc_cases.CASES)
 def test_efc_extreme_values(gpu, fmt, name, dtype):
     """Catches an intermediate that overflows, underflows or turns a zero into noise."""
-    run = _run_and_check(gpu, fmt, _case(name, dtype), (129, 160, 256), magnitude=0.0)
+    run = run_and_check(gpu, fmt, make_case(name, dtype), (129, 160, 256), magnitude=0.0)
     if fmt != "fp8":  # plain fp8 has no scale to move its range
         largest = 2.0**5 if fmt == "nvfp4" else 2.0**40  # E4M3 scales have a small range
         for magnitude in (1 / largest, largest):
-            _run_and_check(
-                gpu, fmt, _case(name, dtype), (129, 160, 256), run=run, magnitude=magnitude
+            run_and_check(
+                gpu, fmt, make_case(name, dtype), (129, 160, 256), run=run, magnitude=magnitude
             )
     for level in (2.0**-100, 2.0**100):
-        _run_and_check(gpu, fmt, _case(name, dtype), (129, 160, 256), run=run, level=level)
+        run_and_check(gpu, fmt, make_case(name, dtype), (129, 160, 256), run=run, level=level)
 
 
 @pytest.mark.parametrize("name", [name for name in efc_cases.CASES if name != "reductions"])
@@ -176,6 +180,97 @@ def test_efc_repeats(gpu, fmt, name):
         run(a, b, case)
         first = [output.clone() for output in outputs] if first is None else first
         assert all(map(torch.equal, outputs, first))
+
+
+@pytest.mark.parametrize("output", ["nvfp4", "mxfp8"])
+@pytest.mark.parametrize("name", efc_cases.QUANTIZED_CASES)
+def test_efc_block_scaled_outputs(gpu, fmt, name, output, tile):
+    """Catches wrong scales or codes at every size, and at values that need the whole range."""
+    run = None
+    transposed = name == "quantized_and_transposed"
+    for mnk in [(132, 160, 256), (4096, 4096, 1024)] if transposed else SIZES:
+        run = run_and_check(gpu, fmt, make_case(name, output), mnk, tile, run)
+    run_and_check(gpu, fmt, make_case(name, output), (132, 160, 256), tile, run, magnitude=0.0)
+    if name == "quantized":  # its norm constant follows the level
+        # A norm constant of 1 takes the scales to both ends of their type.
+        for level, norm in itertools.product((2.0**-120, 2.0**-100, 2.0**100), (None, 1.0)):
+            case = make_case(name, output, norm=norm)
+            run_and_check(gpu, fmt, case, (129, 160, 256), tile, run, level=level)
+
+
+@pytest.mark.parametrize("output", ["nvfp4", "mxfp8"])
+def test_efc_block_scales_of_nan(gpu, simple, output):
+    """Catches a NaN that the maximum of a block hides."""
+    m, n, k = 129, 160, 128
+    a, b = ref.make_operand(simple, m, k, seed=1), ref.make_operand(simple, n, k, seed=2)
+    scale = 1 / ref.matmul(a, b)[0].square().mean().sqrt().item()
+    case = efc_cases.quantized(m, n, output, scale, 1.0)
+    case.arguments[-1][37] = torch.nan  # the vector that the epilogue adds to every row
+    case.arguments[1].view(torch.uint8).zero_()
+    efc_cases.compile_gemm(make_gemm(gpu, simple, case.epilogue), a, b, case)(a, b, case)
+    _, _, factors = ref.unpack_block_scaled(*case.arguments[:2])
+    block = 37 // (16 if output == "nvfp4" else 32)
+    assert factors[:, block].isnan().all()
+    assert not torch.cat([factors[:, :block], factors[:, block + 1 :]], 1).isnan().any()
+
+
+@pytest.mark.parametrize("output", ["nvfp4", "mxfp8"])
+def test_efc_block_scaled_output_repeats(gpu, simple, output):
+    """Catches a race between threads that share a block: 50 launches, identical bytes."""
+    m, n, k = 2048, 4096, 288
+    a, b = ref.make_operand(simple, m, k, seed=1), ref.make_operand(simple, n, k, seed=2)
+    scale = 1 / ref.matmul(a, b)[0].square().mean().sqrt().item()
+    case = efc_cases.quantized(m, n, output, scale, 1.0)
+    run = efc_cases.compile_gemm(make_gemm(gpu, simple, case.epilogue), a, b, case)
+    outputs = [x.view(torch.uint8) for x in case.arguments[:2]]
+    first = None
+    for _ in range(50):
+        for x in outputs:
+            x.fill_(0xFF)
+        run(a, b, case)
+        first = [x.clone() for x in outputs] if first is None else first
+        assert all(map(torch.equal, outputs, first))
+
+
+@pytest.mark.parametrize("output", ["nvfp4", "mxfp8"])
+def test_efc_batches_of_block_scaled_outputs(gpu, scaled, output, tile):
+    """Catches the scales of a batch written over those of another one."""
+    batch, m, n, k = 3, 1537, 1440, 128
+    a = [ref.make_operand(scaled, m, k, seed=i) for i in range(batch)]
+    b = [ref.make_operand(scaled, n, k, seed=9 + i) for i in range(batch)]
+    stacked = [
+        ref.Operand(torch.stack([x.data for x in t]), None, torch.cat([x.scales for x in t]))
+        for t in (a, b)
+    ]
+    outputs = [efc_cases.block_scaled_output(m, n, output) for _ in range(batch)]
+    d, scales = torch.stack([d for d, _ in outputs]), torch.cat([s for _, s in outputs])
+
+    def epilogue(efc_config, D, scales):
+        D.store(efc_config.accum(), scales=scales, norm_constant=0.25)
+
+    case = efc_cases.Case(epilogue, [d, scales], None)
+    efc_cases.compile_gemm(make_gemm(gpu, scaled, epilogue, tile), *stacked, case)(*stacked, case)
+    for i, part in enumerate(scales.chunk(batch)):
+        product, bound = ref.matmul(a[i], b[i])
+        ref.check_block_scaled(d[i], part, 0.25, lambda x: (x, x.abs()), product, bound)
+
+
+def test_efc_output_feeds_the_next_gemm(gpu, scaled):
+    """Catches an output whose layout is not the one the next GEMM reads its A from."""
+    m, n, k, columns = 300, 416, 288, 200
+    a, b = ref.make_operand(scaled, m, k, seed=1), ref.make_operand(scaled, n, k, seed=2)
+    product, bound = ref.matmul(a, b)
+    scale = 1 / product.square().mean().sqrt().item()
+    first = efc_cases.quantized(m, n, scaled, scale, 1.0)
+    efc_cases.compile_gemm(make_gemm(gpu, scaled, first.epilogue), a, b, first)(a, b, first)
+    first.check(product, bound)
+
+    a, *_ = ref.unpack_block_scaled(*first.arguments[:2])
+    b = ref.make_operand(scaled, columns, n, seed=3)
+    product, bound = ref.matmul(a, b)
+    second = efc_cases.store(m, columns, torch.float32, 1.0, 1.0)
+    efc_cases.compile_gemm(make_gemm(gpu, scaled, second.epilogue), a, b, second)(a, b, second)
+    second.check(product, bound)
 
 
 def test_efc_two_reductions_of_one_target(gpu, simple):
@@ -317,6 +412,93 @@ def test_efc_refuses_misaligned_rows(gpu, first_n, fmt):
         run(*tensors(120))
 
 
+def _with(index, change):
+    return lambda arguments: [change(x) if i == index else x for i, x in enumerate(arguments)]
+
+
+@pytest.mark.parametrize(
+    "of, message",
+    [
+        (_with(0, lambda d: torch.zeros(128, 128, device="cuda")), "must be fp4"),
+        (_with(0, lambda d: d[:64]), "shape of the output"),
+        (_with(1, lambda s: s[:-512]), "must hold 1024 scales"),
+        (_with(1, lambda s: s.view(torch.float8_e8m0fnu)), "of type"),
+        (_with(1, lambda s: s.repeat(2)[1:1025]), "multiple of 16 bytes"),
+        (_with(1, lambda s: s.repeat(2)[::2]), "contiguous"),
+        (_with(1, lambda s: s[:16].expand(64, 16)), "contiguous"),
+        (_with(1, lambda s: s.repeat(2).view(32, 64)[:, :32]), "contiguous"),
+    ],
+)
+@pytest.mark.parametrize("compiled", [False, True])
+def test_efc_refuses_wrong_block_scaled_outputs(gpu, simple, of, message, compiled):
+    """Catches scales written past a short buffer, or a D that cannot have scales, at
+    compile time and in a later call."""
+    a, b = ref.make_operand(simple, 128, 128, seed=1), ref.make_operand(simple, 128, 128, seed=2)
+    outputs = efc_cases.block_scaled_output(128, 128, "nvfp4")
+
+    def epilogue(efc_config, D, scales):
+        D.store(efc_config.accum(), scales=scales)
+
+    case = efc_cases.Case(epilogue, outputs, None)
+    wrong = efc_cases.Case(epilogue, of(outputs), None)
+    gemm = make_gemm(gpu, simple, epilogue)
+    if compiled:
+        run = efc_cases.compile_gemm(gemm, a, b, case)
+        with pytest.raises(ValueError, match=message):
+            run(a, b, wrong)
+    else:
+        with pytest.raises(ValueError, match=message):
+            efc_cases.compile_gemm(gemm, a, b, wrong)
+
+
+@pytest.mark.parametrize("n, major", [(80, "n"), (128, "m")])
+def test_efc_refuses_partial_blocks(gpu, simple, n, major):
+    """Catches a last block that would count columns past N, or scales along columns."""
+    a, b = ref.make_operand(simple, 128, 128, seed=1), ref.make_operand(simple, n, 128, seed=2)
+    d, scales = efc_cases.block_scaled_output(128, 128, "mxfp8")
+    d = d[:, :n] if major == "n" else d.mT
+    case = efc_cases.Case(
+        lambda efc_config, D, s: D.store(efc_config.accum(), scales=s), [d, scales], None
+    )
+    with pytest.raises(ValueError, match="contiguous and N a multiple of 32"):
+        efc_cases.compile_gemm(make_gemm(gpu, simple, case.epilogue), a, b, case)
+
+
+@pytest.mark.parametrize(
+    "body, message",
+    [
+        (
+            lambda c, D, s: D.store(c.accum(), scales=s, via=Transport.SYNC_GMEM_STORE),
+            "stored with TMA",
+        ),
+        (lambda c, D, s: D.store(c.accum_split(2)[0], scales=s), "accum_split"),
+        (lambda c, D, s: (s.store(c.accum()), D.store(c.accum(), scales=s)), "anything else"),
+        (lambda c, D, s: (D.store(c.accum(), scales=s), s.store(c.accum())), "anything else"),
+        (
+            lambda c, D, s: (
+                D.store(c.accum(), scales=s),
+                s.remap_modes[:, :, :].reduce(c.accum(), op=c.ADD),
+            ),
+            "anything else",
+        ),
+        (lambda c, D, s: D.store(c.accum() + s.load(), scales=s), "anything else"),
+        (lambda c, D, s: (D.store(c.accum(), scales=s), D.store(c.accum(), scales=s)), "twice"),
+        (lambda c, D, s: D.remap_modes[0, 1, 2].store(c.accum(), scales=s), "remap"),
+        (lambda c, D, s: D.store(c.accum(), scales=s.remap_modes[0, 1, 2]), "remap"),
+    ],
+)
+def test_efc_refuses_wrong_uses_of_block_scales(gpu, simple, body, message):
+    """Catches an epilogue whose scales would be missing or overwritten."""
+    a, b = ref.make_operand(simple, 128, 128, seed=1), ref.make_operand(simple, 128, 128, seed=2)
+
+    def epilogue(efc_config, D, scales):
+        body(efc_config, D, scales)
+
+    case = efc_cases.Case(epilogue, efc_cases.block_scaled_output(128, 128, "nvfp4"), None)
+    with pytest.raises(ValueError, match=message):
+        efc_cases.compile_gemm(make_gemm(gpu, simple, epilogue), a, b, case)
+
+
 def test_efc_refuses_one_total_per_batch(gpu, simple):
     """Catches a reduction that keeps neither M nor N but is not a scalar: no path folds it."""
 
@@ -377,7 +559,7 @@ def test_efc_refuses_empty_operands(gpu, fmt, which):
 
 def test_efc_one_row_of_any_pitch(gpu, simple):
     """Catches a refusal, or a use, of the 120-byte stride of the only row."""
-    _run_and_check(gpu, simple, _case("swiglu", torch.bfloat16), (1, 120, 128))
+    run_and_check(gpu, simple, make_case("swiglu", torch.bfloat16), (1, 120, 128))
 
 
 @pytest.mark.parametrize(
@@ -414,6 +596,15 @@ def _swap_scales(a, b):
             lambda a, b: (dataclasses.replace(a, scales=a.scales[: a.scales.numel() // 2]), b),
             "elements",
         ),
+        (
+            lambda a, b: (
+                dataclasses.replace(
+                    a, scales=a.scales.cuda()[:16].expand(a.scales.numel() // 16, 16)
+                ),
+                b,
+            ),
+            "contiguous",
+        ),
         (lambda a, b: (a, ref.make_operand("mxfp8", 128, 256, seed=2)), "NVFP4"),
         (
             lambda a, b: (
@@ -423,7 +614,7 @@ def _swap_scales(a, b):
             "16 bytes",
         ),
     ],
-    ids=["scale_type", "scale_size", "mixed", "ragged_rows"],
+    ids=["scale_type", "scale_size", "scale_gaps", "mixed", "ragged_rows"],
 )
 def test_efc_refuses_wrong_nvfp4_operands(gpu, of, message):
     """Catches scale factors or rows that the kernel would read as something else."""

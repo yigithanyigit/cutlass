@@ -203,6 +203,73 @@ def _round_binary(value, precision, min_exponent, largest):
 _PRECISION = {torch.float32: (24, -126), torch.bfloat16: (8, -126), torch.float8_e4m3fn: (4, -6)}
 
 
+def _with_error(epilogue, product, bound, ops):
+    """``epilogue(product)`` and the first two parts of the error of ``check``."""
+    value, largest = epilogue(product)
+    carried = torch.zeros_like(value)
+    for even, odd in itertools.product((-1, 1), repeat=2):
+        shifted = product.clone()
+        shifted[:, 0::2] += even * bound[:, 0::2]
+        shifted[:, 1::2] += odd * bound[:, 1::2]
+        carried = torch.maximum(carried, (value - epilogue(shifted)[0]).abs())
+    return value, carried + ops * 2 * _U32 * largest
+
+
+def unpack_block_scaled(data, scales):
+    """An NVFP4 or MXFP8 matrix (rows, columns) that a kernel wrote, as an operand for the
+    next GEMM, with its codes and its scales (rows, blocks) decoded to fp64."""
+    codes = data.cpu().view(torch.uint8)
+    if data.dtype == torch.float4_e2m1fn_x2:
+        value = decode_fp4(torch.stack([codes & 15, codes >> 4], -1).flatten(-2))
+        block, decode = 16, decode_e4m3
+    else:
+        value, block, decode = decode_e4m3(codes), 32, decode_e8m0
+    offsets = scale_factor_offsets(value.shape[0], value.shape[1] // block)
+    factors = decode(scales.cpu().view(torch.uint8)[offsets])
+    return Operand(data, value * factors.repeat_interleave(block, 1), scales), value, factors
+
+
+def check_block_scaled(data, scales, norm, epilogue, product, bound, ops: int = 8):
+    """Assert a block-scaled output against ``epilogue(product)`` in fp64.
+
+    Every block of a row has one scale, ``largest magnitude * norm / largest code``,
+    rounded to the nearest E4M3 value (NVFP4) or up to a power of two (MXFP8).  The codes
+    are ``value * norm / scale`` for the scale that was stored, rounded to the nearest."""
+    value, error = _with_error(epilogue, product, bound, ops)
+    value, error = value.cpu() * norm, error.cpu() * norm
+    _, codes, factors = unpack_block_scaled(data, scales)
+    fp4 = data.dtype == torch.float4_e2m1fn_x2
+    block, largest, precision = (16, 6.0, (2, 0)) if fp4 else (32, 448.0, (4, -6))
+
+    def blocks(x):
+        return x.unflatten(1, (-1, block)).amax(2)
+
+    peak, slack = blocks(value.abs()) / largest, blocks(error) / largest
+    if fp4:
+        slack = slack + 0.5 * _ulp(peak + slack, *_PRECISION[torch.float8_e4m3fn])
+        right = (factors - peak.clamp(max=448.0)).abs() <= slack
+    else:
+        low, high = (
+            torch.exp2(torch.log2(x.clamp(2.0**-127, 2.0**127)).ceil())
+            for x in (peak - slack, peak + slack)
+        )
+        right = (factors >= low) & (factors <= high)
+    assert right.all(), (
+        f"{int((~right).sum())} scales are wrong; first at {tuple((~right).nonzero()[0].tolist())}: "
+        f"got {factors[~right][0].item()}, expected {peak[~right][0].item()} +- {slack[~right][0].item()}"
+    )
+    factors = factors.repeat_interleave(block, 1)
+    # A scale that rounds to 0 has no inverse: the largest fp32 value stands for it.
+    inverse = torch.where(factors == 0, torch.finfo(torch.float32).max / norm, 1 / factors)
+    exact, error = value * inverse, error * inverse
+    allowed = error + 0.5 * _ulp(exact.abs() + error, *precision)
+    right = (codes - exact.clamp(-largest, largest)).abs() <= allowed
+    assert right.all(), (
+        f"{int((~right).sum())} codes are wrong; first at {tuple((~right).nonzero()[0].tolist())}: "
+        f"got {codes[~right][0].item()}, expected {exact[~right][0].item()}"
+    )
+
+
 def check(got, epilogue, product, bound, ops: int = 8):
     """Assert one kernel output against ``epilogue(product)`` in fp64.
 
@@ -223,14 +290,7 @@ def check(got, epilogue, product, bound, ops: int = 8):
         value, largest = epilogue(accumulator)
         return value.clamp(-saturated, saturated), largest
 
-    value, largest = expect(product)
-    carried = torch.zeros_like(value)
-    for even, odd in itertools.product((-1, 1), repeat=2):
-        shifted = product.clone()
-        shifted[:, 0::2] += even * bound[:, 0::2]
-        shifted[:, 1::2] += odd * bound[:, 1::2]
-        carried = torch.maximum(carried, (value - expect(shifted)[0]).abs())
-    carried = carried + ops * 2 * _U32 * largest
+    value, carried = _with_error(expect, product, bound, ops)
     allowed = carried + 0.5 * _ulp(value.abs() + carried, *_PRECISION[got.dtype])
     expected = round_to(value, got.dtype)
     got = got.double().view_as(value)

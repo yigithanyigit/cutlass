@@ -89,7 +89,9 @@ def scalar(m, n, dtype, scale, level):
 
     d, alpha = _output(m, n, dtype), _as_fp32(scale)
     return Case(
-        epilogue, [d, alpha], lambda p, e: ref.check(d, lambda x: (x * alpha, (x * alpha).abs()), p, e)
+        epilogue,
+        [d, alpha],
+        lambda p, e: ref.check(d, lambda x: (x * alpha, (x * alpha).abs()), p, e),
     )
 
 
@@ -235,6 +237,126 @@ def reductions(m, n, dtype, scale, level):
 
 
 CASES = {f.__name__: f for f in (store, scalar, vectors, residual, mixed, swiglu, reductions)}
+
+
+def block_scaled_output(m, n, fmt):
+    """An empty NVFP4 or MXFP8 matrix: its codes and its scale buffer.  The bytes start as
+    NaN scales, so a missing one is found."""
+    block, columns = (16, n // 2) if fmt == "nvfp4" else (32, n)
+    dtypes = {
+        "nvfp4": (torch.float4_e2m1fn_x2, torch.float8_e4m3fn),
+        "mxfp8": (torch.float8_e4m3fn, torch.float8_e8m0fnu),
+    }[fmt]
+    sizes = (m, columns), (ref.scale_factor_bytes(m, n // block),)
+    return [
+        torch.full(size, 0xFF, dtype=torch.uint8, device="cuda").view(dtype)
+        for size, dtype in zip(sizes, dtypes)
+    ]
+
+
+def quantized(m, n, fmt, scale, level, norm=None):
+    """Catches a scale of the wrong block or row, a maximum that misses elements, codes
+    scaled by another block's scale, and a dropped norm constant."""
+
+    def epilogue(efc_config, D, scales, alpha, norm, col_bias):
+        value = efc_config.accum() * alpha + col_bias.remap_modes[:, 0, :].load()
+        D.store(value, scales=scales, norm_constant=norm)
+
+    d, scales = block_scaled_output(m, n, fmt)
+    alpha, norm = _as_fp32(scale), _as_fp32(3.0 / level if norm is None else norm)
+    bias = _normal(n, 13) * level
+
+    def reference(x):
+        value = x * alpha
+        return value + bias.double(), value.abs() + bias.double().abs()
+
+    def check(p, e):
+        ref.check_block_scaled(d, scales, norm, reference, p, e)
+
+    return Case(epilogue, [d, scales, alpha, norm, bias], check)
+
+
+def quantized_and_plain(m, n, fmt, scale, level):
+    """Catches a second output, of a type that spreads a row over lanes, or a reduction
+    that disturbs the block maxima."""
+
+    def epilogue(efc_config, D, scales, Aux, total, alpha):
+        value = efc_config.accum() * alpha
+        Aux.store(value)
+        D.store(efc_config.relu(value), scales=scales)
+        total.remap_modes[:, :, :].reduce(value * 0 + 1, op=efc_config.ADD)
+
+    d, scales = block_scaled_output(m, n, fmt)
+    aux, alpha = _output(m, n, torch.bfloat16), _as_fp32(scale)
+    total = torch.zeros(1, device="cuda")
+
+    def check(p, e):
+        def reference(x):
+            return (x * alpha).clamp(min=0), (x * alpha).abs()
+
+        ref.check_block_scaled(d, scales, 1.0, reference, p, e)
+        ref.check(aux, lambda x: (x * alpha, (x * alpha).abs()), p, e)
+        assert total.item() == m * n
+
+    return Case(epilogue, [d, scales, aux, total, alpha], check)
+
+
+def quantized_twice(m, n, fmt, scale, level):
+    """Catches an output that uses the block layout or the scratch memory of another one."""
+
+    def epilogue(efc_config, D, scales, Other, other_scales, Aux, alpha):
+        value = efc_config.accum() * alpha
+        D.store(value, scales=scales)
+        Other.store(value * value, scales=other_scales)
+        Aux.store(value)
+
+    d, scales = block_scaled_output(m, n, fmt)
+    other, other_scales = block_scaled_output(m, n, "mxfp8" if fmt == "nvfp4" else "nvfp4")
+    aux, alpha = _output(m, n, torch.float32), _as_fp32(scale)
+
+    def check(p, e):
+        def reference(x):
+            return x * alpha, (x * alpha).abs()
+
+        ref.check_block_scaled(d, scales, 1.0, reference, p, e)
+        ref.check_block_scaled(
+            other, other_scales, 1.0, lambda x: ((x * alpha) ** 2, (x * alpha) ** 2), p, e
+        )
+        ref.check(aux, reference, p, e)
+
+    return Case(epilogue, [d, scales, other, other_scales, aux, alpha], check)
+
+
+def quantized_and_transposed(m, n, fmt, scale, level):
+    """Catches an output that is written with the axis order, the type or the transport of
+    another one.  Not for one row, which has no contiguous columns; m a multiple of 4."""
+
+    def epilogue(efc_config, D, scales, Aux, Direct, alpha):
+        value = efc_config.accum() * alpha
+        D.store(value, scales=scales)
+        Aux.store(value)
+        Direct.store(value, via=efc_config.SYNC_GMEM_STORE)
+
+    d, scales = block_scaled_output(m, n, fmt)
+    aux, direct = _output(n, m, torch.float32).mT, _output(m, n, torch.bfloat16)
+    alpha = _as_fp32(scale)
+
+    def check(p, e):
+        def reference(x):
+            return x * alpha, (x * alpha).abs()
+
+        ref.check_block_scaled(d, scales, 1.0, reference, p, e)
+        ref.check(aux, reference, p, e)
+        ref.check(direct, reference, p, e)
+
+    return Case(epilogue, [d, scales, aux, direct, alpha], check)
+
+
+# Epilogues with a block-scaled output; ``dtype`` is the name of its format.
+QUANTIZED_CASES = {
+    f.__name__: f
+    for f in (quantized, quantized_and_plain, quantized_twice, quantized_and_transposed)
+}
 
 
 def matrix(t):
