@@ -477,6 +477,47 @@ class Configuration:
                     f"group_reduce() not implemented for phase {self.phase}"
                 )
 
+    def piecewise(self, limits, *functions):
+        """The value of ``functions[0]()`` in the columns before ``limits[0]``, of
+        ``functions[1]()`` from there to ``limits[1]``, and so on::
+
+            D.store(efc_config.piecewise((6144,), lambda: normalize(x), lambda: x))
+
+        An MMA tile computes its own piece only, with the staged loads and the statistics
+        that this piece needs, so a cheap piece costs little.  The limits must be multiples
+        of the MMA tile's N; ``where`` with ``column_index`` takes any column, and computes
+        both sides.
+
+        :param limits: The ascending columns at which a new piece starts, constants of the
+            kernel.
+        :param functions: One function without parameters per piece, that returns its value.
+            They must not change anything outside, as a tile runs only one of them.
+        :raises ValueError: If the widths differ, or a function stores or reduces.
+        """
+        pieces = self.efc.pieces
+        match self.phase:
+            case Phase.ParameterAnalysis:
+                return pieces.analyze(limits, functions, self.efc.group_ops)
+
+            case Phase.ThreadOperation:
+                context = self.epilogue_context
+                group_reduce = getattr(context, "group_reduce", None)
+                return pieces.run(context.piece, functions, group_reduce)
+
+            case Phase.PyTorchEvaluation:
+                import torch
+
+                values = [function() for function in functions]
+                scale = self.accum_value.shape[1] // values[0].shape[1]
+                bounds = [0, *(limit // scale for limit in limits), None]
+                ranges = zip(values, bounds, bounds[1:])
+                return torch.cat([v[:, low:high] for v, low, high in ranges], 1)
+
+            case _:
+                raise NotImplementedError(
+                    f"piecewise() not implemented for phase {self.phase}"
+                )
+
     def column_index(self):
         """The output column of every element, for a condition or a schedule along N::
 

@@ -62,9 +62,27 @@ class _Program:
         self.tensors, self.kernel, self.fp64, self.steps = [], [], [], []
         kinds = [self.scale, self.bias, self.activation, self.swap, self.rotate, self.table]
         kinds += [self.condition] + [self.normalize] * 3 * with_groups
-        self.has_matrix, self.group = False, None
-        for kind in self.random.choices(kinds, k=self.random.randint(3, 6)):
-            kind()
+        self.has_matrix, self.group, self.num_tables = False, None, 0
+        self.kinds, self.limits, self.pieces = kinds, (), []
+        self._draw(self.random.randint(3, 6))
+
+    def _draw(self, count):
+        """At most four tables: five Float32 ones do not fit the shared memory of every GPU."""
+        for kind in self.random.choices(self.kinds, k=count):
+            if self.num_tables < 4 or kind not in (self.table, self.rotate):
+                kind()
+
+    def split_in_pieces(self, tile_n):
+        """The steps so far stay common; two to four ranges of columns get their own ones."""
+        starts = range(tile_n, self.n, tile_n)
+        count = self.random.randint(1, min(3, len(starts)))
+        self.limits = tuple(sorted(self.random.sample(starts, count)))
+        for _ in range(count + 1):
+            first = len(self.kernel)
+            self._draw(self.random.randint(0, 2))
+            self.pieces.append((self.kernel[first:], self.fp64[first:]))
+            del self.kernel[first:], self.fp64[first:]
+            self.steps.append("|")
 
     def _add(self, step, kernel, fp64, tensor=None):
         if tensor is not None:
@@ -161,6 +179,7 @@ class _Program:
 
     def _table(self):
         self.has_matrix = True
+        self.num_tables += 1
         period = self.random.choice([128, 256, 384, 1152])
         x = _normal((self.m, period), self.random.randrange(1000))
         return period, x, _repeated(x, self.n).double()
@@ -192,15 +211,24 @@ class _Program:
         self._add(f"rotate {period}", kernel, fp64, x)
 
 
-def make_case(seed, m, n, dtype, scale, with_groups=False):
-    """The case of one seed.  Every second one ends with a product of the two parts."""
+def make_case(seed, m, n, dtype, scale, with_groups=False, tile_n=None):
+    """The case of one seed.  Every second one ends with a product of the two parts.  With
+    ``tile_n``, the MMA tile's columns, the last steps differ between ranges of columns."""
     program = _Program(seed, m, n, with_groups)
+    if tile_n is not None:
+        program.split_in_pieces(tile_n)
     is_split = seed % 2 == 1
 
     def body(efc_config, D, alpha, *tensors):
-        value = efc_config.accum() * alpha
-        for step, index in program.kernel:
-            value = step(efc_config, value, None if index is None else tensors[index])
+        def run(steps, value):
+            for step, index in steps:
+                value = step(efc_config, value, None if index is None else tensors[index])
+            return value
+
+        value = run(program.kernel, efc_config.accum() * alpha)
+        if program.pieces:
+            functions = [lambda steps=kernel: run(steps, value) for kernel, _ in program.pieces]
+            value = efc_config.piecewise(program.limits, *functions)
         if is_split:
             a, b = efc_config.accum_split(2, value)
             value = a * b
@@ -210,6 +238,15 @@ def make_case(seed, m, n, dtype, scale, with_groups=False):
         value, largest = x * alpha, (x * alpha).abs()
         for step in program.fp64:
             value, largest = step(value, largest)
+        if program.pieces:
+            # Groups and pairs of columns do not cross a limit: compute all, keep a range.
+            bounds, parts = (0, *program.limits, n), []
+            for (_, steps), low, high in zip(program.pieces, bounds, bounds[1:]):
+                part = value, largest
+                for step in steps:
+                    part = step(*part)
+                parts.append([x[:, low:high] for x in part])
+            value, largest = (torch.cat(x, 1) for x in zip(*parts))
         if is_split:
             (a, b), (p, q) = _pairs(value), _pairs(largest)
             value, largest = a * b, p * b.abs() + a.abs() * q
@@ -219,7 +256,7 @@ def make_case(seed, m, n, dtype, scale, with_groups=False):
     epilogue = create_named_epilogue(["efc_config", *names], body)
     d = efc_cases._output(m, n // 2 if is_split else n, dtype)
     alpha, ops = efc_cases._as_fp32(scale), 4 * len(program.steps) + 4
-    print(f"seed {seed}: {program.steps}, split {is_split}, {dtype}")
+    print(f"seed {seed}: {program.steps}, {program.limits}, split {is_split}, {dtype}")
     return efc_cases.Case(
         epilogue,
         [d, alpha, *program.tensors],

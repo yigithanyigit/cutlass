@@ -203,6 +203,73 @@ def test_efc_groups_in_batches_and_bf16(gpu, simple, tile, group):
         assert torch.equal(got, of_groups(x, group, lambda g: g.amin(1, keepdim=True)) - p)
 
 
+def test_efc_groups_in_pieces(gpu, simple, tile):
+    """Catches a statistic that one piece reads from the register of the other one, and a
+    first pass that is missing or runs for the wrong tiles."""
+    if tile[0][1] % 128 != 0:
+        pytest.skip("refused, see test_efc_refuses_wrong_groups")
+    limit, group = 768, 128
+
+    def epilogue(efc_config, D, table):
+        x = efc_config.accum()
+        total = efc_config.group_reduce(x, group)
+
+        def below():
+            high = efc_config.group_reduce(x, group, efc_config.MAX)
+            return (high + total) * table.load(repeat=True)
+
+        def above():
+            return x - efc_config.group_reduce(x, group, efc_config.MIN) + total
+
+        low = efc_config.piecewise((limit,), below, above)
+        D.store(low + efc_config.group_reduce(x + 1, group, efc_config.MAX))
+
+    m, n = 515, 2080
+    d = efc_cases._output(m, n, torch.float32)
+    table = torch.randint(-3, 4, (m, 256)).float().cuda()
+    product, _ = launch(gpu, simple, epilogue, (m, n), [d, table], tile)
+    x = product.cuda()
+    total = of_groups(x, group, lambda g: g.sum(1, keepdim=True))
+    high, low = (of_groups(x, group, lambda g: f(g, 1, True)) for f in (torch.amax, torch.amin))
+    below = (high + total) * table.double()[:, torch.arange(n) % 256]
+    expected = torch.cat((below[:, :limit], (x - low + total)[:, limit:]), 1) + high + 1
+    assert torch.equal(d.double(), expected)
+
+
+@pytest.mark.parametrize("statistic_in", [0, 1, 2])
+def test_efc_groups_in_one_piece(gpu, simple, tile, statistic_in):
+    """Catches a tile that takes the first pass of another piece, or misses its own: only one
+    piece has a statistic, and it alone loads a table and joins parts."""
+    if tile[0][1] % 128 != 0:
+        pytest.skip("refused, see test_efc_refuses_wrong_groups")
+    limits = (256, 1536)
+
+    def epilogue(efc_config, D, table):
+        x = efc_config.accum()
+
+        def statistic():
+            a, b = efc_config.accum_split(2, efc_config.group_reduce(x, 128) - x)
+            c, _ = efc_config.accum_split(2, table.load(repeat=True))
+            return efc_config.accum_join(b * c, a)
+
+        functions = [lambda: x * 3, lambda: x + 1, lambda: -x]
+        functions[statistic_in] = statistic
+        D.store(efc_config.piecewise(limits, *functions))
+
+    m, n = 515, 2080
+    d = efc_cases._output(m, n, torch.float32)
+    table = torch.randint(-3, 4, (m, 256)).float().cuda()
+    product, _ = launch(gpu, simple, epilogue, (m, n), [d, table], tile)
+    x = product.cuda()
+    pieces = [x * 3, x + 1, -x]
+    y = of_groups(x, 128, lambda g: g.sum(1, keepdim=True)) - x
+    c = table.double()[:, torch.arange(n) % 256][:, 0::2]
+    pieces[statistic_in] = torch.stack((y[:, 1::2] * c, y[:, 0::2]), 2).flatten(1)
+    bounds = (0, *limits, n)
+    expected = torch.cat([p[:, i:j] for p, i, j in zip(pieces, bounds, bounds[1:])], 1)
+    assert torch.equal(d.double(), expected)
+
+
 def test_efc_groups_repeat(gpu, simple, tile):
     """Catches a race between the two passes over a group: 50 launches, identical bits."""
 
@@ -219,14 +286,17 @@ def test_efc_groups_repeat(gpu, simple, tile):
         assert torch.equal(d, first)
 
 
+@pytest.mark.parametrize("with_pieces", [False, True])
 @pytest.mark.parametrize("seed", range(60))
-def test_efc_random_epilogues_with_groups(gpu, simple, seed):
+def test_efc_random_epilogues_with_groups(gpu, simple, seed, with_pieces):
     """Catches a statistic that is right alone and wrong next to the other blocks."""
     tiles = [tile for tile in (gpu.BASE_TILE, *gpu.TILES) if tile[0][1] % 128 == 0]
     dtype = [torch.bfloat16, torch.float32, torch.float8_e4m3fn][seed % 3]
     a, b, product = integer_product(simple, 515, 1312)
-    case = efc_random.make_case(seed, 515, 1312, dtype, 0.25, with_groups=True)
-    gemm = make_gemm(gpu, simple, case.epilogue, tiles[seed % len(tiles)])
+    tile = tiles[seed % len(tiles)]
+    pieces = {"tile_n": tile[0][1]} if with_pieces else {}
+    case = efc_random.make_case(seed, 515, 1312, dtype, 0.25, with_groups=True, **pieces)
+    gemm = make_gemm(gpu, simple, case.epilogue, tile)
     efc_cases.compile_gemm(gemm, a, b, case)(a, b, case)
     case.check(product.cuda(), torch.zeros_like(product).cuda())
 

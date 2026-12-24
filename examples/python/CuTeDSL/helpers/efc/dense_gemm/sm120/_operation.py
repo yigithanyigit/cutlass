@@ -92,6 +92,8 @@ class _PingpongMixin:
     operands are ``(A, B)`` or ``(A, B, SFA, SFB)``."""
 
     Kernel = _Kernel
+    # Both warp groups count the load stages of every tile, so every tile has all.
+    skips_loads = False
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -616,20 +618,25 @@ class _PingpongMixin:
                 self.efc.kernel.slice_written_tensors_per_mma_tile_index(tile_coord_mnl)
                 self.efc.kernel.load_tile_vectors(group_barrier, tile_coord_mnl)
                 self.efc.kernel.reduce_smem_init(group_barrier)
-                for subtile_idx in cutlass.range_constexpr(subtile_cnt):
-                    self._select_subtile(tTR_rAcc_tile, tTR_rAcc, subtile_idx)
-                    self._epilogue_subtile(
-                        warp_idx,
-                        subtile_idx,
-                        tile_coord_mnl,
-                        tTR_rAcc,
-                        subtile_idx % self.num_d_stage,
-                        c_pipeline,
-                        c_state,
-                        d_pipeline,
-                        group_barrier,
-                    )
-                    c_state.advance()
+                num_pieces = len(self.efc.pieces.limits) + 1
+                for piece in cutlass.range_constexpr(num_pieces):
+                    is_this_piece = self._is_piece(piece, tile_coord_mnl)
+                    if is_this_piece:
+                        for subtile_idx in cutlass.range_constexpr(subtile_cnt):
+                            self._select_subtile(tTR_rAcc_tile, tTR_rAcc, subtile_idx)
+                            self._epilogue_subtile(
+                                warp_idx,
+                                subtile_idx,
+                                tile_coord_mnl,
+                                tTR_rAcc,
+                                subtile_idx % self.num_d_stage,
+                                c_pipeline,
+                                c_state,
+                                d_pipeline,
+                                group_barrier,
+                                piece=piece,
+                            )
+                            c_state.advance()
                 self.efc.kernel.reduce_smem_flush(group_barrier, tile_coord_mnl)
                 c_state.advance(subtile_cnt)
                 # The other group reuses the buffers, so no store may be pending.

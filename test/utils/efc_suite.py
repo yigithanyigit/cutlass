@@ -157,7 +157,7 @@ def test_efc_vector_transports(gpu, simple, via, tile):
 def test_efc_stays_inside_tensors(gpu, kernel):
     """Catches an access past the end of a tensor, in the last tile of M or N: cp.async and
     direct accesses have no bounds check in hardware, unlike TMA."""
-    fmt = "nvfp4" if kernel == "block_scaled" else "fp8"
+    fmt = "nvfp4" if kernel in ("block_scaled", "pieces") else "fp8"
     (tile_m, tile_n), _, (cluster_m, _) = gpu.BASE_TILE
     operation = gpu.OPERATIONS[fmt]
     child = subprocess.run(
@@ -661,13 +661,18 @@ def test_efc_refuses_mixed_widths(gpu, simple, join, message):
         efc_cases.compile_gemm(make_gemm(gpu, simple, epilogue), a, b, case)
 
 
+@pytest.mark.parametrize("with_pieces", [False, True])
 @pytest.mark.parametrize("seed", range(60))
-def test_efc_random_epilogues(gpu, simple, seed):
+def test_efc_random_epilogues(gpu, simple, seed, with_pieces):
     """Catches blocks that are right alone and wrong together."""
     tiles = [gpu.BASE_TILE, *gpu.TILES]
-    dtype = DTYPES[seed % 3]
-    case = lambda m, n, scale, _: efc_random.make_case(seed, m, n, dtype, scale)  # noqa: E731
-    run_and_check(gpu, simple, case, (515, 1312, 128), tiles[seed % len(tiles)])
+    dtype, tile = DTYPES[seed % 3], tiles[seed % len(tiles)]
+    pieces = {"tile_n": tile[0][1]} if with_pieces else {}
+
+    def case(m, n, scale, _):
+        return efc_random.make_case(seed, m, n, dtype, scale, **pieces)
+
+    run_and_check(gpu, simple, case, (515, 1312, 128), tile)
 
 
 def test_efc_repeats_any_legal_period(gpu, simple, tile):
@@ -726,6 +731,93 @@ def test_efc_refuses_rows_shorter_than_a_tma_copy(gpu, simple):
     gemm = make_gemm(gpu, simple, epilogue)
     with pytest.raises(ValueError, match="16 bytes"):
         efc_cases.compile_gemm(gemm, a, b, efc_cases.Case(epilogue, [d, c], None))
+
+
+@pytest.mark.parametrize(
+    "via", [Transport.TMA, Transport.ASYNC_GMEM_LOAD, Transport.SYNC_GMEM_LOAD]
+)
+@pytest.mark.parametrize("loads", [(), (0,), (1,), (0, 2), (1, 3), (0, 1, 2, 3)])
+def test_efc_loads_of_pieces(gpu, simple, tile, loads, via):
+    """Catches a tile that waits for a load that nobody starts, or takes the load of another
+    tile: some pieces load C, the last one E, the others nothing.  The pieces begin
+    after the first MMA tile and before the last one, and a launch of one tile has only
+    the first piece."""
+    columns, m = tile[0][1], 515
+    tiles = 11
+    limits = tuple(columns * i for i in (1, 4, tiles - 1))
+    factors = (2, 3, 4, 5)
+
+    def epilogue(efc_config, D, half, C, E):
+        x = efc_config.accum()
+
+        def piece(p):
+            y = x * factors[p] + (C.load(via=via) if p in loads else 0)
+            return y - E.load(via=via) if p == 3 and loads else y
+
+        functions = [lambda p=p: piece(p) for p in range(4)]
+        value = efc_config.piecewise(limits, *functions)
+        D.store(value)
+        half.store(efc_config.accum_split(2, value)[1])
+
+    run, batch = None, 2
+    for n in (columns * tiles, columns * tiles - 32, columns, 32):
+        generator = torch.Generator().manual_seed(1)
+        a, b = (torch.randint(-1, 2, (batch, x, 32), generator=generator).double() for x in (m, n))
+        c = torch.randint(-9, 9, (batch, m, n), generator=generator).double()
+        piece = (torch.arange(n)[:, None] >= torch.tensor(limits)).sum(1)
+        expected = (a @ b.mT) * torch.tensor(factors)[piece]
+        expected += c * torch.isin(piece, torch.tensor(loads, dtype=piece.dtype))
+        e = torch.randint(-9, 9, (batch, m, n), generator=generator).double()
+        expected -= e * (piece == 3) * bool(loads)
+        d, half = (torch.empty(batch, m, x, device="cuda") for x in (n, n // 2))
+        operands = [ref.make_exact(simple, x) for x in (a, b)]
+        case = efc_cases.Case(epilogue, [d, half, c.float().cuda(), e.float().cuda()], None)
+        if run is None:
+            gemm = make_gemm(gpu, simple, epilogue, tile)
+            run = efc_cases.compile_gemm(gemm, *operands, case)
+        for _ in range(3):
+            d.fill_(torch.nan)
+            run(*operands, case)
+            assert torch.equal(d.cpu().double(), expected)
+            assert torch.equal(half.cpu().double(), expected[..., 1::2])
+
+
+@pytest.mark.parametrize(
+    "body, message",
+    [
+        (lambda c, D, x: c.piecewise((100,), lambda: x, lambda: -x), "needs multiples"),
+        (lambda c, D, x: c.piecewise((0,), lambda: x, lambda: -x), "ascending, positive"),
+        (lambda c, D, x: c.piecewise((512, 256), *[lambda: x] * 3), "ascending, positive"),
+        (lambda c, D, x: c.piecewise((256, 512), *[lambda: x] * 2), "one function more"),
+        (lambda c, D, x: c.piecewise((), lambda: x), "at least one column"),
+        (lambda c, D, x: c.piecewise((256,), lambda: x, lambda: 1.0), "a value per column"),
+        (
+            lambda c, D, x: c.piecewise((256,), lambda: x, lambda: c.accum_split(2)[0]),
+            "1/1 and 1/2",
+        ),
+        (lambda c, D, x: c.piecewise((256,), lambda: D.store(x), lambda: x), "cannot run in"),
+        (
+            lambda c, D, x: c.piecewise(
+                (256,), lambda: D.remap_modes[:, 0, :].reduce(x, op=c.ADD), lambda: x
+            ),
+            "cannot run in",
+        ),
+        (
+            lambda c, D, x: c.piecewise((256,), lambda: x, lambda: c.piecewise((512,), None, None)),
+            "once",
+        ),
+    ],
+)
+def test_efc_refuses_wrong_pieces(gpu, simple, body, message):
+    """Catches a tile with columns of two pieces, and a store that some tiles skip."""
+
+    def epilogue(efc_config, D):
+        D.store(body(efc_config, D, efc_config.accum()))
+
+    a, b = ref.make_operand(simple, 128, 128, seed=1), ref.make_operand(simple, 1024, 128, seed=2)
+    case = efc_cases.Case(epilogue, [torch.empty(128, 1024, device="cuda")], None)
+    with pytest.raises(ValueError, match=message):
+        efc_cases.compile_gemm(make_gemm(gpu, simple, epilogue), a, b, case)
 
 
 @pytest.mark.parametrize("limit", [0, 1, 700, 1056])

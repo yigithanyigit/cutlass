@@ -93,6 +93,7 @@ def epilogue(efc_config, C, D, alpha, beta, X, x_factor, Y):
 | `efc_config.accum_join(*parts)` | Put `accum_split` parts next to each other again, in full width |
 | `efc_config.group_reduce(value, group, op=)` | Reduce `value` over groups of adjacent columns, in full width |
 | `efc_config.column_index()` | The output column of every element |
+| `efc_config.piecewise(limits, *functions)` | Another function per range of columns; a tile runs one of them |
 | `efc_config.swiglu()` / `geglu()` / `reglu()` / `gated(gate_activation)` | A gated linear unit `up * activation(gate)` from a two-way split, without naming the halves. See [Gate Shorthands](#gate-shorthands) |
 | `tensor.load()` | Read a supplemental tensor from global memory |
 | `tensor.load(via=...)` | Read through an explicit data transport. See [Per-Tensor Transport](#per-tensor-transport) |
@@ -1647,6 +1648,25 @@ subtile of each group, and the part of the epilogue before the statistic a secon
 
 `column_index()` reads the same coordinate fragment, in any placement of the columns.
 
+## Pieces along N
+
+`piecewise(limits, *functions)` gives each range of columns its own function.  `where` computes
+both sides for every column.  A piece is a branch per MMA tile instead: the epilogue is traced
+once per piece, and `Pieces.has_column` picks the one that the tile's first column belongs to.
+
+- **Limits.**  Any number of ascending columns, multiples of the MMA tile's N, so that a tile is
+  never in two pieces.  They are constants of the kernel because the check needs them, and
+  because the compiler drops what a piece does not use.
+- **Loads.**  A tile of a piece without staged loads gets none: the load warp skips the tile and
+  the epilogue does not wait.  Both sides ask `_tile_loads`, so they agree on the number of
+  stages.  If all pieces load something, every tile loads all staged tensors.  On Blackwell RTX
+  every tile loads, as two warp groups share the stages.
+- **Statistics.**  The registers of `group_reduce` are numbered over the whole epilogue.  A piece
+  skips the numbers of the others, and a tile without a statistic has no first pass.
+- **Code size.**  The subtile loop appears once per piece.
+- **Refused inside.**  Stores and reductions: a tile runs one function, and an output written by
+  only some of the tiles would have holes.  A function must not change state outside of itself.
+
 ---
 
 ## 11. Built-in Activation Functions
@@ -2211,6 +2231,7 @@ and example files under
 | `_remap.py` | Tensor mode-remapping helpers (CuTe and PyTorch) used by both phases |
 | `_repeat.py` | Tables that repeat along N: shape of the view, checks, and the shift of the view by whole periods |
 | `_group.py` | Statistics of groups of columns: checks, the fold, and the state between the two passes |
+| `_piecewise.py` | Ranges of columns with their own function: checks, and which piece loads, has statistics and holds a tile |
 | `_tensor.py` | `Tensor` proxy with `.load()` / `.store()` / `.reduce()` / `.remap_modes[...]`, the `_RemapModesAccessor` subscript helper, the `_ensure_no_reduce_read_conflict` invariant called from both `load()` and `reduce()`, and the `_emit_warpgroup_reduce` `@cute.jit` skeleton (plus the four `_op_*` Python helpers it consults for per-op identity / warp-reduce / cross-warp combine / final atomic) that emits the cross-warp fold for scalar reductions, and `_emit_axis_reduce` that emits the per-element atomic scatter for kept-axis (row / column) reductions; exposed as `EFC.Tensor` / `EFC._RemapModesAccessor` via class-body `ClassVar` aliases |
 | `_configuration.py` | `Configuration`: phase-specialized epilogue dispatcher, `accum()`, `accum_split()` with its in-thread re-view and cross-lane gather, `gated()` and the `swiglu` / `geglu` / `reglu` shorthands, built-in activation functions, `__getattr__` chameleon dispatch; exposed as `EFC.Configuration` via a class-body `ClassVar` alias |
 | `_base.py` | Core framework: `VariadicParameters`, `JIT` / `Kernel` companion base classes, `_OperationProtocol`, the outer `EFC` class. `EFC.Phase` / `EFC.Tensor` / `EFC._RemapModesAccessor` / `EFC.Configuration` / `EFC.JIT` / `EFC.Kernel` are class-body `ClassVar` aliases reachable through normal class-attribute lookup |

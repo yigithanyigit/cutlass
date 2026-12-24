@@ -755,6 +755,8 @@ class Tensor:
         accum_split_parts: int = None
         # The tensor repeats along N (``load(repeat=True)``).
         repeat: bool = False
+        # The pieces of the epilogue that load the tensor, None for the part outside them.
+        pieces: set = dataclasses.field(default_factory=set)
         # The name of the tensor to be remapped.
         mapped_source: str = None
         # The remapping modes to define the new tensor in respect to the
@@ -1011,6 +1013,7 @@ class Tensor:
                         f"Tensor {self.name!r} is loaded with and without repeat."
                     )
                 self.attributes.repeat = repeat
+                self.attributes.pieces.add(self.efc.pieces.current)
                 self._record_copy_options(via, num_bits_per_copy)
                 # Record that the tensor is read:
                 self.attributes.is_read = True
@@ -1102,6 +1105,7 @@ class Tensor:
         match self.phase:
             case Phase.ParameterAnalysis:
                 self._record_copy_options(via, num_bits_per_copy)
+                self.efc.pieces.refuse_inside("Tensor.store()")
                 self._record_split_provenance(value)
                 # Record that the tensor is written:
                 self.attributes.is_written = True
@@ -1251,6 +1255,7 @@ class Tensor:
             )
         match self.phase:
             case Phase.ParameterAnalysis:
+                self.efc.pieces.refuse_inside("Tensor.reduce()")
                 # Reduction is only meaningful when the destination
                 # has fewer modes than the output, which in EFC is
                 # expressed by routing through ``remap_modes``.  A

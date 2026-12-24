@@ -736,7 +736,9 @@ class _DenseGemmEFCKernelBase(common_efc.EFC.Kernel):
         self.foreach_written_tensor(f)
 
     @trace_in_mlir
-    def load_direct_read_tensors_per_subtile(self, mma_tile_coord_mnl, subtile_idx):
+    def load_direct_read_tensors_per_subtile(
+        self, mma_tile_coord_mnl, subtile_idx, piece
+    ):
         """Fire one synchronous direct global-memory load per direct-read
         tensor for the current subtile, filling the per-thread register
         fragment that ``epilogue_computation``'s ``load_setup`` will hand
@@ -750,6 +752,8 @@ class _DenseGemmEFCKernelBase(common_efc.EFC.Kernel):
         preds = {}
 
         def f(tensor_name, attributes):
+            if not {None, piece} & attributes.pieces:
+                return
             if not attributes.is_direct or not attributes.is_read:
                 return
             if attributes.transport is common_efc.Transport.TILE_GMEM_LOAD:

@@ -59,7 +59,7 @@ import typing
 
 import cutlass
 
-from . import _repeat
+from . import _piecewise, _repeat
 from ._configuration import Configuration
 from ._helpers import (
     NEWLINE_AND_TAB,
@@ -652,6 +652,7 @@ class EFC(typing.Generic[JITT, KernelT]):
         self.group_size = None
         self.group_ops = []
         self.is_group_value_late = False
+        self.pieces = _piecewise.Pieces()
         # The epilogue uses the output columns of its elements.
         self.needs_coordinates = False
         self.analyze_epilogue(epilogue_function_configuration)

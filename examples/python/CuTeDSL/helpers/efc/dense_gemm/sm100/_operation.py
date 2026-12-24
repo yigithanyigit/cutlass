@@ -26,7 +26,9 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+import functools
 import math
+import operator
 import types
 import typing
 
@@ -367,6 +369,16 @@ class _DenseGemmEFCJIT(common_efc.EFC.JIT):
         if num_parts is None:
             return epi_tile
         return common_efc.narrow_epi_tile_n(epi_tile, num_parts)
+
+    def piece_loads(self, piece) -> bool:
+        """Whether a tile of ``piece`` reads a tensor that is staged per subtile."""
+        return any(
+            attributes.is_read
+            and attributes.is_staged
+            and not attributes.degenerate_to_scalar
+            and bool({None, piece} & attributes.pieces)
+            for attributes in self.efc.parameter_attributes.values()
+        )
 
     @trace_in_mlir
     def tensors_with_short_rows(self, epi_tile):
@@ -1258,6 +1270,12 @@ class _DenseGemmEFCKernel(_DenseGemmEFCKernelBase):
                 epi_tile,
             )
 
+        columns = self.operation.mma_tiler[1]
+        if any(limit % columns != 0 for limit in self.efc.pieces.limits):
+            raise ValueError(
+                f"piecewise() needs multiples of the MMA tile's {columns} columns, got "
+                f"{self.efc.pieces.limits}: use where() with column_index() for others."
+            )
         # The subtiles that hold one group of ``group_reduce``.
         self.group_subtiles = 1
         if cutlass.const_expr(self.efc.group_size is not None):
@@ -2478,6 +2496,7 @@ class DenseGemmEFC:
         epilogue_sync_barrier,
         statistics=None,
         is_first_pass=False,
+        piece=0,
     ):
         """What the epilogue's body needs for one pass over one subtile."""
         retile_t2r_fragment = self.efc.kernel.retile_t2r_fragment
@@ -2531,10 +2550,11 @@ class DenseGemmEFC:
         # ``load_setup`` will hand to the body via
         # ``epilogue_context.load[name]``.
         self.efc.kernel.load_direct_read_tensors_per_subtile(
-            mma_tile_coord_mnl, subtile_idx
+            mma_tile_coord_mnl, subtile_idx, piece
         )
         kernel = self.efc.kernel
         epilogue_context.is_first_pass = is_first_pass
+        epilogue_context.piece = piece
         if cutlass.const_expr(self.efc.group_size is not None):
             epilogue_context.group_reduce = common_efc.GroupReducer(
                 self.efc.group_size,
@@ -2555,6 +2575,7 @@ class DenseGemmEFC:
         tTR_rAcc,
         epilogue_sync_barrier,
         statistics,
+        piece: cutlass.Constexpr,
     ):
         """The first pass over a group that several subtiles hold: run the epilogue on
         each of them for the group's ``statistics`` only."""
@@ -2573,6 +2594,7 @@ class DenseGemmEFC:
                 epilogue_sync_barrier,
                 statistics,
                 is_first_pass=True,
+                piece=piece,
             )
             self.efc.kernel.epilogue_computation(epilogue_context)
 
@@ -2589,25 +2611,28 @@ class DenseGemmEFC:
         d_pipeline,
         epilogue_sync_barrier,
         statistics=None,
+        piece: cutlass.Constexpr = 0,
+        loads: cutlass.Constexpr = True,
     ):
         """Run the epilogue on one subtile, whose accumulator is in ``tTR_rAcc``:
         load the supplemental tensors, compute, store."""
         # Wait for the staged supplemental loads (TMA and/or
         # cp.async) on the single load pipeline.
-        if cutlass.const_expr(self.efc.kernel.smem_read):
+        if cutlass.const_expr(self.efc.kernel.smem_read and loads):
             c_pipeline.consumer_wait(c_pipeline_consumer_state)
             mark_mlir("cpasync cons: waited")
 
         # Load supplemental tensors from shared memory to register.
-        self.efc.kernel.load_tensors_from_smem_to_register(
-            c_pipeline_consumer_state.index
-        )
+        if cutlass.const_expr(loads):
+            self.efc.kernel.load_tensors_from_smem_to_register(
+                c_pipeline_consumer_state.index
+            )
 
         cute.arch.fence_proxy(
             "async.shared",
             space="cta",
         )
-        if cutlass.const_expr(self.efc.kernel.smem_read):
+        if cutlass.const_expr(self.efc.kernel.smem_read and loads):
             # One lane releases the stage for the whole warp, so
             # it waits for every lane's loads.
             cute.arch.sync_warp()
@@ -2624,6 +2649,7 @@ class DenseGemmEFC:
             d_buffer,
             epilogue_sync_barrier,
             statistics,
+            piece=piece,
         )
 
         # Execute the EFC epilogue.
@@ -2660,6 +2686,25 @@ class DenseGemmEFC:
 
         epilogue_sync_barrier.arrive_and_wait()
 
+    @property
+    def skips_loads(self) -> bool:
+        """Whether tiles of some pieces of the epilogue load no staged tensor."""
+        return len({self.efc.jit.piece_loads(piece) for piece in self.efc.pieces}) == 2
+
+    def _tile_loads(self, mma_tile_coord_mnl):
+        """Whether this tile belongs to a piece that loads staged tensors."""
+        loads = [
+            self._is_piece(piece, mma_tile_coord_mnl)
+            for piece in self.efc.pieces
+            if self.efc.jit.piece_loads(piece)
+        ]
+        return functools.reduce(operator.or_, loads)
+
+    def _is_piece(self, piece, mma_tile_coord_mnl):
+        """Whether the tile belongs to ``piece`` of the epilogue."""
+        column = mma_tile_coord_mnl[1] * self.mma_tiler[1]
+        return self.efc.pieces.has_column(piece, column)
+
     @cute.jit
     def _load_supplemental_tensors(
         self, tile_sched, work_tile, c_pipeline, tidx, epi_tile
@@ -2686,6 +2731,10 @@ class DenseGemmEFC:
                 mma_tile_coord_mnl,
             )
             if_debug(lambda: cute.printf("cpasync prod subtile_cnt={}\n", subtile_cnt))
+
+            if cutlass.const_expr(self.skips_loads):
+                if not self._tile_loads(mma_tile_coord_mnl):
+                    subtile_cnt = 0
 
             # Assume the pipeline can work even in the case there is no
             # tensor to load and so subtile_cnt is 0.
@@ -3525,40 +3574,53 @@ class DenseGemmEFC:
                     statistics = cute.make_rmem_tensor(
                         (len(self.efc.group_ops),), cutlass.Float32
                     )
-                for subtile_idx in cutlass.range(subtile_cnt):
-                    tTR_tAcc_mn = tTR_tAcc[(None, None, None, subtile_idx)]
-                    if cutlass.const_expr(group_subtiles == 1):
-                        cute.copy(tiled_copy_t2r, tTR_tAcc_mn, tTR_rAcc)
-                    # The subtiles of a tile follow each other along N.
-                    elif subtile_idx % group_subtiles == 0:
-                        self._reduce_group(
-                            subtile_idx,
-                            mma_tile_coord_mnl,
-                            tiled_copy_t2r,
-                            tTR_tAcc,
-                            tTR_rAcc,
-                            epilogue_sync_barrier,
-                            statistics,
-                        )
-                    else:
-                        cute.copy(tiled_copy_t2r, tTR_tAcc_mn, tTR_rAcc)
-                    log(f"cute.copy tiled_copy_t2r = {tiled_copy_t2r!s}")
-                    log(f"cute.copy tTR_tAcc_mn = {tTR_tAcc_mn!s}")
-                    log(f"cute.copy tTR_rAcc = {tTR_rAcc!s}")
-
-                    self._epilogue_subtile(
-                        warp_idx,
-                        subtile_idx,
-                        mma_tile_coord_mnl,
-                        tTR_rAcc,
-                        (num_prev_subtiles + subtile_idx) % self.num_d_stage,
-                        c_pipeline,
-                        c_pipeline_consumer_state,
-                        d_pipeline,
-                        epilogue_sync_barrier,
-                        statistics,
+                num_pieces = len(self.efc.pieces.limits) + 1
+                for piece in cutlass.range_constexpr(num_pieces):
+                    has_groups = self.efc.pieces.has_statistics(
+                        piece, self.efc.group_ops
                     )
-                    c_pipeline_consumer_state.advance()
+                    passes = group_subtiles if has_groups else 1
+                    loads = self.efc.jit.piece_loads(piece) or not self.skips_loads
+                    is_this_piece = self._is_piece(piece, mma_tile_coord_mnl)
+                    if is_this_piece:
+                        for subtile_idx in cutlass.range(subtile_cnt):
+                            tTR_tAcc_mn = tTR_tAcc[(None, None, None, subtile_idx)]
+                            if cutlass.const_expr(passes == 1):
+                                cute.copy(tiled_copy_t2r, tTR_tAcc_mn, tTR_rAcc)
+                            # The subtiles of a tile follow each other along N.
+                            elif subtile_idx % group_subtiles == 0:
+                                self._reduce_group(
+                                    subtile_idx,
+                                    mma_tile_coord_mnl,
+                                    tiled_copy_t2r,
+                                    tTR_tAcc,
+                                    tTR_rAcc,
+                                    epilogue_sync_barrier,
+                                    statistics,
+                                    piece,
+                                )
+                            else:
+                                cute.copy(tiled_copy_t2r, tTR_tAcc_mn, tTR_rAcc)
+                            log(f"cute.copy tiled_copy_t2r = {tiled_copy_t2r!s}")
+                            log(f"cute.copy tTR_tAcc_mn = {tTR_tAcc_mn!s}")
+                            log(f"cute.copy tTR_rAcc = {tTR_rAcc!s}")
+
+                            self._epilogue_subtile(
+                                warp_idx,
+                                subtile_idx,
+                                mma_tile_coord_mnl,
+                                tTR_rAcc,
+                                (num_prev_subtiles + subtile_idx) % self.num_d_stage,
+                                c_pipeline,
+                                c_pipeline_consumer_state,
+                                d_pipeline,
+                                epilogue_sync_barrier,
+                                statistics,
+                                piece,
+                                loads,
+                            )
+                            if cutlass.const_expr(loads):
+                                c_pipeline_consumer_state.advance()
 
                 # Flush the per-CTA SMEM fold buffers (accumulated across
                 # all subtiles) to global memory -- one global atomic per

@@ -279,6 +279,30 @@ def rotation(m, n, dtype, scale, level, period=128):
     return Case(epilogue, arguments, lambda p, e: ref.check(d, reference, p, e))
 
 
+def piecewise(m, n, dtype, scale, level):
+    """Catches a tile that computes the other piece, loads that belong to another tile after
+    tiles without loads, or an output that one of the pieces leaves out."""
+    limits = (768, 1536)
+
+    def epilogue(efc_config, D, alpha, C, bias):
+        value = efc_config.accum() * alpha
+        plus = lambda: value + C.load()  # noqa: E731
+        value = efc_config.piecewise(limits, plus, lambda: value * 0.5, plus)
+        D.store(value + bias.remap_modes[:, 0, :].load())
+
+    d, alpha = _output(m, n, dtype), _as_fp32(scale)
+    c, bias = _normal((m, n), 16) * level, _normal(n, 13) * level
+
+    def reference(x):
+        column = torch.arange(n, device="cuda")
+        is_middle = (column >= limits[0]) & (column < limits[1])
+        value = torch.where(is_middle, x * alpha * 0.5, x * alpha + c.double())
+        largest = (x * alpha).abs() + c.double().abs() + bias.double().abs()
+        return value + bias.double(), largest
+
+    return Case(epilogue, [d, alpha, c, bias], lambda p, e: ref.check(d, reference, p, e))
+
+
 def _swiglu(gate, up):
     sigmoid = torch.sigmoid(gate)
     value = up * gate * sigmoid
@@ -367,6 +391,7 @@ CASES = {
         complex_multiply,
         scale_per_position,
         rotation,
+        piecewise,
         reductions,
     )
 }

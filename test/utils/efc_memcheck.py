@@ -114,6 +114,37 @@ def every_load(m, n, scale):
     return efc_cases.Case(epilogue, [d, aux, alpha, *terms], check)
 
 
+def pieces(m, n, scale, limit, groups):
+    """The first MMA tile along N repeats a table, and has a statistic of its groups on GPUs
+    with ``group_reduce``; the others load a matrix.  All add a vector that repeats."""
+
+    def epilogue(efc_config, D, alpha, table, C, bias):
+        x = efc_config.accum() * alpha
+
+        def first():
+            low = efc_config.group_reduce(x, limit, op=efc_config.MIN) if groups else x
+            return table.load(repeat=True) - low
+
+        value = efc_config.piecewise((limit,), first, lambda: x + C.load())
+        D.store(value + bias.remap_modes[:, 0, :].load(repeat=True))
+
+    d, alpha = efc_cases._output(m, n, torch.float32), efc_cases._as_fp32(scale)
+    table, c = efc_cases._normal((m, limit), 26), efc_cases._normal((m, n), 27)
+    bias = efc_cases._normal(100, 28)
+
+    def reference(x):
+        value = x * alpha
+        low = value[:, :limit].amin(1, keepdim=True) if groups else value[:, :limit]
+        first = table.double()[:, : min(n, limit)] - low
+        size = value.abs().amax() + 8  # above every term of a sum
+        value = torch.cat([first, (value + c.double())[:, limit:]], 1)
+        return value + efc_cases._repeated(bias.double(), n), size.expand(m, n)
+
+    return efc_cases.Case(
+        epilogue, [d, alpha, table, c, bias], lambda p, e: ref.check(d, reference, p, e)
+    )
+
+
 def _of_suite(name, *args):
     return lambda m, n, scale: getattr(efc_cases, name)(m, n, *args, scale, 1.0)
 
@@ -122,12 +153,15 @@ KERNELS = {
     "every_load": every_load,
     "reductions": _of_suite("reductions", torch.bfloat16),
     "block_scaled": _of_suite("quantized_twice", "nvfp4"),
+    "pieces": None,  # depends on the tile and the GPU
 }
 
 
 def main(module, name, fmt, kernel, tile_m, tile_n, cluster_m, guard=guarded):
     tile_m, tile_n, cluster_m = int(tile_m), int(tile_n), int(cluster_m)
-    make_case = KERNELS[kernel]
+    make_case = KERNELS[kernel] or (
+        lambda m, n, scale: pieces(m, n, scale, tile_n, groups="sm120" not in module)
+    )
     run, long = None, 3 * tile_n - 32  # three tiles along N, the last one not complete
     sizes = [(1, long), (tile_m // 2 + 1, long), (tile_m - 1, long), (tile_m + 1, long)]
     for m, n in [*sizes, (tile_m, 32)]:

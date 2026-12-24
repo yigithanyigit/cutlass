@@ -336,6 +336,25 @@ schedule along N. It needs ``epi_dtype=cutlass.Float32``:
    is_left = efc_config.column_index() < limit
    D.store(efc_config.where(is_left, y, x))
 
+``where`` computes both values for every column. ``piecewise(limits, *functions)``
+runs one function per range of columns, and an MMA tile does the work and the
+loads of its own range only:
+
+.. code-block:: python
+
+   # silu before column 4096, C added from column 6144, nothing in between
+   D.store(
+       efc_config.piecewise(
+           (4096, 6144),
+           lambda: efc_config.silu(x),
+           lambda: x,
+           lambda: x + C.load(),
+       )
+   )
+
+The limits are constants and multiples of the MMA tile's N. The functions
+return a value each, and must not store, reduce, or change anything outside.
+
 Per-Tensor Data Transport
 -------------------------
 
@@ -404,6 +423,8 @@ Constraints
   that part cannot be reduced.
 - ``group_reduce`` takes one group size per epilogue, and needs an MMA tile with 128
   rows per CTA and contiguous output rows.
+- ``piecewise`` is used once per epilogue. If every range loads a matrix, each
+  tile loads the matrices of all ranges.
 - A tensor loaded with ``repeat=True`` uses the default transport and is not
   accessed in another way in the same epilogue.
 - A block-scaled output uses TMA and is not remapped or written from
