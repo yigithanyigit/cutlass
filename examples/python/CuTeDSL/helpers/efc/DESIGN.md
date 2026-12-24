@@ -18,6 +18,7 @@
 14. [Constraints and Limitations](#14-constraints-and-limitations)
 15. [Debugging & Logging](#15-debugging--logging)
 16. [Block-Scaled (MX) Operands](#16-block-scaled-mx-operands)
+17. [Blackwell RTX (SM120)](#17-blackwell-rtx-sm120)
 
 ---
 
@@ -111,11 +112,9 @@ def epilogue(efc_config, C, D, alpha, beta, X, x_factor, Y):
     # x_factor is 0-d: broadcast to all dimensions of the output.
     result = (
         efc_config.relu(
-            efc_config.accum() * alpha
-            + C.remap_modes[:, 0, 1].load() * beta
+            efc_config.accum() * alpha + C.remap_modes[:, 0, 1].load() * beta
         )
-        + X.remap_modes[0, :, 1].load()
-        * x_factor.remap_modes[:, :, :].load()
+        + X.remap_modes[0, :, 1].load() * x_factor.remap_modes[:, :, :].load()
     )
     D.store(result)
 ```
@@ -154,6 +153,7 @@ qualified form:
 ```python
 from helpers.efc import Transport
 
+
 def epilogue(efc_config, bias, D):
     v = efc_config.accum()
     v = v + bias.load(via=Transport.SYNC_GMEM_LOAD)
@@ -187,14 +187,33 @@ gemm = DenseGemmEFC(
 
 # Compile with actual tensors (triggers parameter analysis)
 compiled_gemm = gemm.compile(
-    a_tensor, b_tensor, max_active_clusters, stream,
+    a_tensor,
+    b_tensor,
+    max_active_clusters,
+    stream,
     # Supplemental arguments in the same order as the epilogue parameters
-    c_tensor, d_tensor, alpha, beta, x_tensor, x_factor, y_tensor,
+    c_tensor,
+    d_tensor,
+    alpha,
+    beta,
+    x_tensor,
+    x_factor,
+    y_tensor,
 )
 
 # Execute
-compiled_gemm(a_tensor, b_tensor, stream,
-              c_tensor, d_tensor, alpha, beta, x_tensor, x_factor, y_tensor)
+compiled_gemm(
+    a_tensor,
+    b_tensor,
+    stream,
+    c_tensor,
+    d_tensor,
+    alpha,
+    beta,
+    x_tensor,
+    x_factor,
+    y_tensor,
+)
 ```
 
 Parameter names in the epilogue function signature determine how tensors are
@@ -475,6 +494,7 @@ def __getattr__(self, name):
                 return getattr(cutlass.cute, name)(*args, **kwargs)
             case EFC.Phase.PyTorchEvaluation:
                 return getattr(torch, name)(*args, **kwargs)
+
     return types.MethodType(chameleon, self)
 ```
 
@@ -962,17 +982,18 @@ fewer dimensions than the target. Examples from
 
 ```python
 # C is (N, L) — will be broadcast along M
-c_torch_cpu = create_and_permute_torch_tensor((l, n), ...)   # shape (N, L)
+c_torch_cpu = create_and_permute_torch_tensor((l, n), ...)  # shape (N, L)
 c_tensor, _ = cute_tensor_like(c_torch_cpu, c_dtype, is_dynamic_layout=True)
 
 # x_factor is a 0-d tensor — will be broadcast to all dimensions
-x_factor_torch_cpu = torch.tensor(x_factor, dtype=...)        # shape ()
-x_factor_tensor, _ = cute_tensor_like(x_factor_torch_cpu, epi_dtype,
-                                       is_dynamic_layout=False)  # 0-d: no dynamic layout
+x_factor_torch_cpu = torch.tensor(x_factor, dtype=...)  # shape ()
+x_factor_tensor, _ = cute_tensor_like(
+    x_factor_torch_cpu, epi_dtype, is_dynamic_layout=False
+)  # 0-d: no dynamic layout
 
 # Y is (N, M, L) — transposed relative to D (M, N, L)
 # Created with swapped major order so strides differ from D
-y_torch_cpu = matrix(l, m, n, cd_major == "n", y_dtype)       # shape (M, N, L)
+y_torch_cpu = matrix(l, m, n, cd_major == "n", y_dtype)  # shape (M, N, L)
 ```
 
 **Note**: 0-d tensors must use `is_dynamic_layout=False` because
@@ -1505,8 +1526,8 @@ the stored value, so
 
 ```python
 gate, up = efc_config.accum_split(2)
-D.store(up * efc_config.silu(gate))   # D narrows by 2
-Y.store(efc_config.accum())           # Y does not
+D.store(up * efc_config.silu(gate))  # D narrows by 2
+Y.store(efc_config.accum())  # Y does not
 ```
 
 needs nothing declared.  Marks survive the operators an epilogue applies,
@@ -1594,8 +1615,8 @@ through the call (see "Identifying the Narrowed Tensors").
 
 **Computation**:
 ```python
-Y = A * B                                    # accumulator copy
-D = relu(A*B * alpha + C * beta) + X * x_factor   # fused epilogue
+Y = A * B  # accumulator copy
+D = relu(A * B * alpha + C * beta) + X * x_factor  # fused epilogue
 ```
 
 **Tensor roles**:
@@ -1632,14 +1653,25 @@ for `--alpha`, `--beta`, `--c_dtype`, `--d_dtype`, `--x_dtype`, `--x_factor`,
 **Computation** (Ada FP8 GEMM inspired):
 ```python
 Aux = (alpha * scale_a * scale_b) * Acc + (beta * scale_c) * C + bias
-D   = activation(Aux)
+D = activation(Aux)
 ```
 
 **Dynamic epilogue creation**:
 ```python
 def create_epilogue_function(activation_name: str):
-    def epilogue(efc_config, C, Aux, alpha, beta, bias,
-                 scale_a, scale_b, scale_c, D, leaky_relu_alpha):
+    def epilogue(
+        efc_config,
+        C,
+        Aux,
+        alpha,
+        beta,
+        bias,
+        scale_a,
+        scale_b,
+        scale_c,
+        D,
+        leaky_relu_alpha,
+    ):
         aux_val = (
             (alpha * scale_a * scale_b) * efc_config.accum()
             + (beta * scale_c) * C.load()
@@ -1651,6 +1683,7 @@ def create_epilogue_function(activation_name: str):
             D.store(activation_fn(aux_val, leaky_relu_alpha))
         else:
             D.store(activation_fn(aux_val))
+
     return epilogue
 ```
 
@@ -1662,8 +1695,8 @@ demonstrates how EFC's phase-aware dispatch enables configurable epilogues.
 
 **Computation** (with broadcasting and mode remapping):
 ```python
-Y = A * B + Y_initial      # read-modify-write via remap_modes (Y is transposed)
-D = relu(A*B * alpha + C.broadcast * beta) + X.broadcast * x_factor.broadcast
+Y = A * B + Y_initial  # read-modify-write via remap_modes (Y is transposed)
+D = relu(A * B * alpha + C.broadcast * beta) + X.broadcast * x_factor.broadcast
 ```
 
 **Tensor roles and shapes** (for output `D` of shape M×N×L):
@@ -1686,11 +1719,9 @@ def epilogue(efc_config, C, D, alpha, beta, X, x_factor, Y):
     # x_factor is 0-d broadcast to all dimensions of the output
     result = (
         efc_config.relu(
-            efc_config.accum() * alpha
-            + C.remap_modes[:, 0, 1].load() * beta
+            efc_config.accum() * alpha + C.remap_modes[:, 0, 1].load() * beta
         )
-        + X.remap_modes[0, :, 1].load()
-        * x_factor.remap_modes[:, :, :].load()
+        + X.remap_modes[0, :, 1].load() * x_factor.remap_modes[:, :, :].load()
     )
     D.store(result)
 ```
@@ -1912,8 +1943,7 @@ Wraps functions with MLIR-level entry/exit markers (only active in DEBUG mode):
 
 ```python
 @trace_in_mlir
-def load_tensors_from_smem_to_register(self, index):
-    ...
+def load_tensors_from_smem_to_register(self, index): ...
 ```
 
 Produces markers like `mark_mlir: entering load_tensors_from_smem_to_register`
@@ -2005,6 +2035,40 @@ rows, two 32-bit columns.  Any other tile N is rejected at trace time.
 
 ---
 
+## 17. Blackwell RTX (SM120)
+
+`DenseGemmEFCBlockScaledSm120` (`dense_gemm/sm120/_operation.py`) runs the same
+epilogues as `DenseGemmEFCBlockScaled` on GPUs without `tcgen05` and TMEM.  It
+inherits the framework, the epilogue of one subtile and the epilogue load warp,
+and replaces the main loop: warps multiply (`mma.sync`) into registers.  The MMA
+tile is 128x128, the CTA works alone, and A and B have one dtype and are
+contiguous along K.
+
+Two groups of four warps take turns.  Group 0 computes the CTA's tiles 0, 2, ...
+and group 1 the tiles 1, 3, ...  While one group multiplies, the other runs its
+epilogue.  One warp loads A, B and their scale factors for both groups, and one
+the staged supplemental tensors.  Each group skips the pipeline stages of the
+other one with `PipelineState.advance(count)`.
+
+An order barrier gives each group two turns per tile: one to multiply and one for
+the epilogue.  So only one group at a time reads the A/B stages, and only one uses
+the epilogue's buffers.  Barriers are set up and the pipelines drained as in
+section 5.
+
+| Data | Writer -> reader | Read after | Reused or released after |
+|------|------------------|------------|--------------------------|
+| A/B stage (and SFA/SFB) in SMEM | TMA -> the group whose turn it is | `ab_pipeline.consumer_wait`, which counts the bytes | `sync_warp()`, then `consumer_release`: one lane arrives for its warp |
+| Scale slots past K in SMEM | first warp of the group zeroes -> the group | the group's barrier | with their A/B stage |
+| Accumulator | registers of one thread | - | - |
+| Staged read in SMEM | load warp -> the group whose turn it is | as in section 5 | as in section 5 |
+| Vectors of one tile, reduce slots, fold buffer in SMEM | the group whose turn it is | as in section 5, with the group's barrier | the end of the epilogue's turn: all 128 threads arrive in the order barrier |
+| Written stage in SMEM | the group whose turn it is -> TMA | as in section 5 | within a tile as in section 5; before the turn ends, `d_pipeline.producer_tail` waits for all stores |
+
+Each group has its own named barrier, because one can zero scale slots while the
+other runs its epilogue.
+
+---
+
 ## Key Source Files Reference
 
 All framework files are under `examples/CuTeDSL/helpers/efc/`
@@ -2031,6 +2095,7 @@ and example files under
 | `dense_gemm/sm100/_operation.py` | sm100-specific `DenseGemmEFC` operation class plus `_DenseGemmEFCJIT` and `_DenseGemmEFCKernel` subclasses, warp specialization, TMA, pipelines, persistent tile scheduling |
 | `dense_gemm/sm100/_helpers.py` | sm100 copy/partition helpers (TMEM, SMEM-load, GMEM TMA-store) |
 | `dense_gemm/sm100/_blockscaled.py` | `DenseGemmEFCBlockScaled`: the block-scaled (MX) operation on the base's scale-factor machinery (section 16) |
+| `dense_gemm/sm120/_operation.py` | Blackwell RTX `DenseGemmEFCBlockScaledSm120`: warp-level MMAs, two warp groups in turns (section 17) |
 | `dense_gemm/sm107/_operation.py` | Rubin `DenseGemmEFCSm107` and `DenseGemmEFCBlockScaledSm107`: K=64 MMA builders, Bkeep-Breuse issue loops, shared `_Sm107K64Mixin` |
 
 ### Example files

@@ -62,6 +62,9 @@ One subpackage per architecture provides the operations:
    * - ``helpers.efc.dense_gemm.sm100`` (Blackwell)
      - ``DenseGemmEFC``
      - ``DenseGemmEFCBlockScaled`` (MXFP8, NVFP4)
+   * - ``helpers.efc.dense_gemm.sm120`` (Blackwell RTX)
+     -
+     - ``DenseGemmEFCBlockScaledSm120`` (MXFP8, NVFP4)
    * - ``helpers.efc.dense_gemm.sm107`` (Rubin)
      - ``DenseGemmEFCSm107``
      - ``DenseGemmEFCBlockScaledSm107`` (MXFP8)
@@ -316,7 +319,8 @@ Constraints
   two-CTA instructions (``use_2cta_instrs``); the tiler N is a multiple of 32
   up to 256; the cluster shape has power-of-two sides, at most 16 CTAs, and an
   even M side with two-CTA instructions. The block-scaled operations use the
-  block-scaled instruction's M and a tiler N of 64, 128, 192 or 256.
+  block-scaled instruction's M, a tiler N of 64, 128, 192 or 256, and cluster
+  sides of at most 4.
 - ``check_implementable`` reports a configuration the tensors cannot use
   before any compilation.
 
