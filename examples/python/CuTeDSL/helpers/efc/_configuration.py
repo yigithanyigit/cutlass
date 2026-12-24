@@ -761,9 +761,7 @@ class Configuration:
         PyTorch."""
 
         def chameleon(self, *args, **kwargs):
-            """The great impostor method.
-
-            """
+            """The great impostor method."""
             log(f"Configuration.chameleon {name = } {self.phase = }")
             match self.phase:
                 case Phase.ParameterAnalysis:

@@ -66,6 +66,7 @@ from cutlass.cute.nvgpu import tcgen05
 
 from helpers.efc import log
 
+from .._operation import check_tma_strides
 from ._operation import DenseGemmEFC
 
 # A/B dtype: (scale-factor dtype, K elements per scale factor)
@@ -168,6 +169,7 @@ class DenseGemmEFCBlockScaled(DenseGemmEFC):
     def check_arguments(self, a, b, sfa, sfb, *arguments):
         """See ``DenseGemmEFC.check_arguments``; also checks the scale factors."""
         self.check_valid_scale_factors(a, b, sfa, sfb)
+        self._check_operand_majors(a, b)
         super().check_arguments(a, b, *arguments)
 
     @staticmethod
@@ -205,12 +207,20 @@ class DenseGemmEFCBlockScaled(DenseGemmEFC):
             batch * cute.round_up(mn, _SF_ATOM_MN) * cute.round_up(num_sf_k, _SF_ATOM_K)
         )
 
+    @staticmethod
+    def _check_operand_majors(a, b):
+        """The fp4 MMA only takes operands that are contiguous along K."""
+        for name, operand in (("A", a), ("B", b)):
+            is_fp4 = operand.element_type is cutlass.Float4E2M1FN
+            if is_fp4 and operand.stride[1] != 1:
+                raise ValueError(f"The fp4 operand {name} must be contiguous along K.")
+
     def check_valid_scale_factors(self, a, b, sfa, sfb):
         """Check that each scale-factor buffer has the operands' scale dtype
         and holds the canonical, atom-padded element count of its operand
         (``(M, K, L)`` for SFA, ``(N, K, L)`` for SFB).  The kernel reads that
         whole extent through TMA, so a short buffer would be read out of
-        bounds silently.  The fp4 MMA also needs operands contiguous along K.
+        bounds silently.
 
         :raises ValueError: If any of these does not hold.
         """
@@ -221,13 +231,7 @@ class DenseGemmEFCBlockScaled(DenseGemmEFC):
                     f"{operand.element_type} operands need {sf_dtype} scale "
                     f"factors; {name} is {sf.element_type}"
                 )
-            if (
-                operand.element_type is cutlass.Float4E2M1FN
-                and operand.stride[1] != 1
-            ):
-                raise ValueError(
-                    f"The fp4 operand of {name} must be contiguous along K."
-                )
+            check_tma_strides(name, sf)
             mn, k, batch = operand.shape
             expected = self._canonical_sf_numel(mn, k, batch, sf_vec_size)
             actual = math.prod(sf.shape)
@@ -243,6 +247,10 @@ class DenseGemmEFCBlockScaled(DenseGemmEFC):
         """See ``DenseGemmEFC.check_implementable``; with ``sfa`` and ``sfb``
         (both or neither) the scale factors are checked too."""
         super().check_implementable(a, b, d)
+        try:
+            self._check_operand_majors(a, b)
+        except ValueError as e:
+            raise cutlass.testing.CantImplementError(f"Configuration error: {e}") from e
         if (sfa is None) != (sfb is None):
             raise cutlass.testing.CantImplementError(
                 "Configuration error: pass both scale-factor tensors or neither"

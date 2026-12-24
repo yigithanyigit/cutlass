@@ -269,7 +269,7 @@ class DenseGemmEFCBlockScaledSm107(_Sm107K64Mixin, DenseGemmEFCBlockScaled):
 
     def check_valid_dtypes(self, a_dtype, b_dtype):
         """See ``DenseGemmEFCBlockScaled.check_valid_dtypes``; MXFP8 only."""
-        if a_dtype is cutlass.Float4E2M1FN:
+        if cutlass.Float4E2M1FN in (a_dtype, b_dtype):
             raise ValueError("The Rubin block-scaled EFC supports fp8 A and B only.")
         super().check_valid_dtypes(a_dtype, b_dtype)
 

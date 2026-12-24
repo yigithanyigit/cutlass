@@ -417,10 +417,11 @@ def epilogue_gmem_copy_and_partition_async(
     # into ``(cta_bM, cta_group_size)``; the coord keeps every "rest" mode
     # (the remaining ``cta_group_size, bN, tiles_m, tiles_n, tiles_l``) and
     # selects this CTA's chunk via its V-coord.
-    cta_group_size = cute.size(self._tiled_mma.thr_id.shape)
+    cta_m = self.cta_tile_shape_mnk[0]
+    cta_group_size = self.mma_tiler[0] // cta_m
     gC_mnl = cute.local_tile(
         gC_mnl,
-        (self.mma_tiler[0] // cta_group_size,),
+        (cta_m,),
         (cute.arch.block_idx()[0] % cta_group_size, None, None, None, None),
     )
     # ``flat_divide`` by ``epi_tile`` splits the per-CTA ``(bM, bN)`` into

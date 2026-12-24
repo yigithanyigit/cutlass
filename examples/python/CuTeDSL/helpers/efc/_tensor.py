@@ -411,7 +411,9 @@ def _fold_by_destination(value, op, smem_frag):
             folds[offset] = position, _op_combine(op, value.dtype, partial, frag[i])
         else:
             folds[offset] = i, frag[i]
-    return [(position, offset, partial) for offset, (position, partial) in folds.items()]
+    return [
+        (position, offset, partial) for offset, (position, partial) in folds.items()
+    ]
 
 
 @cute.jit
@@ -865,8 +867,7 @@ class Tensor:
             """Whether the kernel keeps one SMEM buffer per CTA for this
             tensor: a reduction's scratch, or a vector loaded once per tile."""
             return (
-                self.reduce_op is not None
-                or self.transport is Transport.TILE_GMEM_LOAD
+                self.reduce_op is not None or self.transport is Transport.TILE_GMEM_LOAD
             )
 
     def __init__(
@@ -914,10 +915,7 @@ class Tensor:
             raise ValueError(
                 f"Tensor {self.name!r}: num_bits_per_copy is not valid for via={via}."
             )
-        if (
-            via is Transport.TILE_GMEM_LOAD
-            and self.attributes.kept_tile_axis is None
-        ):
+        if via is Transport.TILE_GMEM_LOAD and self.attributes.kept_tile_axis is None:
             raise ValueError(
                 f"Tensor {self.name!r}: TILE_GMEM_LOAD reads a vector broadcast "
                 f"along M or N with remap_modes[...]."

@@ -26,6 +26,7 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+import math
 import types
 import typing
 
@@ -37,7 +38,6 @@ import cutlass.pipeline as pipeline
 import cutlass.utils as utils
 import cutlass.utils.blackwell_helpers as sm100_utils
 import cutlass.utils.blockscaled_layout as blockscaled_utils
-from cutlass.utils.gemm.sm100 import transform_partitioned_tensor_layout
 from cutlass.cute.nvgpu import cpasync, tcgen05
 
 import helpers.efc as common_efc
@@ -329,6 +329,12 @@ class _S2TCopyBundle(typing.NamedTuple):
     tSF_compact: cute.Tensor  # partitioned destination (TMEM)
 
 
+def _max_padding_in_bytes(stage_bytes, alignment):
+    """The most that a buffer, of any number of stages, leaves unused before the
+    next aligned one."""
+    return alignment - math.gcd(stage_bytes, alignment)
+
+
 class _DenseGemmEFCJIT(common_efc.EFC.JIT):
     """The DenseGemmEFC operation's host-side companion.
 
@@ -362,6 +368,8 @@ class _DenseGemmEFCJIT(common_efc.EFC.JIT):
         pipeline stage numbers."""
         self.smem_size_of_read_tensors = 0
         self.smem_size_of_written_tensors = 0
+        # What aligning the staged buffers may cost.
+        self.smem_padding_bytes = 0
         # Fixed (non-staged) SMEM: the reduce scratch and the vectors
         # loaded once per tile.  Accumulated separately from
         # the per-stage read / written totals because it does not
@@ -381,6 +389,12 @@ class _DenseGemmEFCJIT(common_efc.EFC.JIT):
                     self.epi_tile_of(tensor_name, self.operation.epi_tile),
                     1,
                 ),
+            )
+            # A tensor that is read and written has a buffer for each.
+            num_buffers = attributes.is_read + attributes.is_written
+            self.smem_padding_bytes += num_buffers * _max_padding_in_bytes(
+                smem_size_in_bytes_of_a_pipeline_stage,
+                self.operation.buffer_align_bytes,
             )
             # Prepare the information to be asked soon, to memoize this
             # loop.
@@ -1090,9 +1104,7 @@ class _DenseGemmEFCKernel(_DenseGemmEFCKernelBase):
                 (None, None, None),
             )
             # ((ATOM_M, MMA_M), (ATOM_N, MMA_N), loopM, loopN, loopL)
-            tCgReduce = transform_partitioned_tensor_layout(
-                self.operation.thr_mma.partition_C(gReduce_mnl)
-            )
+            tCgReduce = self.partition_output_tile(gReduce_mnl)
             # (EPI_TILE_M, EPI_TILE_N, EPI_M, EPI_N, RestM, RestN, RestL)
             gReduce_epi = cutlass.cute.flat_divide(tCgReduce, epi_tile)
             thr_copy_t2r = tiled_copy_t2r.get_slice(epi_tidx)
@@ -1550,6 +1562,10 @@ class DenseGemmEFC:
         )
 
         self.occupancy = 1
+        # A swizzled SMEM layout needs its buffer on this boundary.
+        self.buffer_align_bytes = 1024
+        # Scale factors are not swizzled; TMA writes them in runs of 128 bytes.
+        self.sf_align_bytes = 128
         # Block-scaled (MX) mainloop support.  When an arch subclass turns
         # this on it must also set ``sf_vec_size`` per call and provide an SF-aware
         # ``_create_tiled_mma`` / ``_create_tiled_mma_sfb``; every SF code
@@ -1835,6 +1851,48 @@ class DenseGemmEFC:
         # Setup attributes that depend on gemm inputs
         self._setup_attributes()
 
+        mainloop_arguments = self._create_mainloop_arguments(a, b, sfa, sfb)
+
+        # Set the TMA related arguments for the tensors used in the EFC.
+        self.efc.jit.create_tma_arguments()
+
+        # Compute grid size
+        # ``d`` stands in for the problem's MN extent; a narrowed ``d`` is
+        # re-viewed at full width so the plain CTA tiler counts the same
+        # work tiles the accumulator covers.
+        d_num_parts = self.efc.parameter_attributes[
+            self.d_name_bigger
+        ].accum_split_parts
+        if cutlass.const_expr(d_num_parts is not None):
+            d = common_efc.extend_split_n(d, d_num_parts)
+        self.tile_sched_params, grid = self._compute_grid(
+            d,
+            self.cta_tile_shape_mnk,
+            self.cluster_shape_mn,
+            self.swizzle_size,
+            self.raster_along,
+            max_active_clusters,
+        )
+
+        self.efc.jit.create_supplemental_arguments_for_kernel()
+
+        # Launch the kernel synchronously
+        self.kernel(
+            *mainloop_arguments,
+            self.epi_tile,
+            self.tile_sched_params,
+            self.efc.kernel.pack_arguments(),
+        ).launch(grid=grid, stream=stream, **self._launch_shape())
+
+    def _launch_shape(self):
+        """The block and cluster of the kernel launch."""
+        return dict(
+            block=[self.threads_per_cta, 1, 1], cluster=(*self.cluster_shape_mn, 1)
+        )
+
+    def _create_mainloop_arguments(self, a, b, sfa, sfb):
+        """The leading arguments of ``kernel``: the tiled MMA, and the TMA atoms,
+        tensors and SMEM layouts of its operands."""
         atom_thr_size = cute.size(self._tiled_mma.thr_id.shape)
 
         # Setup TMA load for A
@@ -1896,31 +1954,7 @@ class DenseGemmEFC:
             mainloop_sf_parameters = self._create_sf_tma_arguments(sfa, sfb)
         log(f"{self.num_tma_load_bytes = }")
 
-        # Set the TMA related arguments for the tensors used in the EFC.
-        self.efc.jit.create_tma_arguments()
-
-        # Compute grid size
-        # ``d`` stands in for the problem's MN extent; a narrowed ``d`` is
-        # re-viewed at full width so the plain CTA tiler counts the same
-        # work tiles the accumulator covers.
-        d_num_parts = self.efc.parameter_attributes[
-            self.d_name_bigger
-        ].accum_split_parts
-        if cutlass.const_expr(d_num_parts is not None):
-            d = common_efc.extend_split_n(d, d_num_parts)
-        self.tile_sched_params, grid = self._compute_grid(
-            d,
-            self.cta_tile_shape_mnk,
-            self.cluster_shape_mn,
-            self.swizzle_size,
-            self.raster_along,
-            max_active_clusters,
-        )
-
-        self.efc.jit.create_supplemental_arguments_for_kernel()
-
-        # Launch the kernel synchronously
-        self.kernel(
+        return (
             self._tiled_mma,
             tma_atom_a,
             tma_tensor_a,
@@ -1929,15 +1963,7 @@ class DenseGemmEFC:
             self.cluster_layout_vmnk,
             self.a_smem_layout_staged,
             self.b_smem_layout_staged,
-            self.epi_tile,
-            self.tile_sched_params,
-            self.efc.kernel.pack_arguments(),
             mainloop_sf_parameters,
-        ).launch(
-            grid=grid,
-            block=[self.threads_per_cta, 1, 1],
-            cluster=(*self.cluster_shape_mn, 1),
-            stream=stream,
         )
 
     def issue_k_tile_gemm(
@@ -2235,6 +2261,241 @@ class DenseGemmEFC:
             sfb_s2t_bundle.tSF_compact,
         )
 
+    def _make_load_pipeline(self, barrier_storage):
+        """The pipeline between the epilogue load warp and the epilogue warps."""
+        # Single load pipeline for every staged supplemental read, TMA and/or
+        # cp.async.  The full-barrier arrival count is the producer's
+        # end-of-stage arrival plus, when cp.async is present, one per load-warp
+        # thread -- each cp.async thread fences its own copies via
+        # ``cp_async_mbarrier_arrive_noinc`` while TMA byte completion drives the
+        # tx-count side.  A pure-TMA read keeps the 2-arrival count
+        # (``arrive_and_expect_tx`` plus an elected end-of-stage arrive that lets
+        # the consumer wait unconditionally even on zero-byte stages).
+        c_producer_group = pipeline.CooperativeGroup(
+            pipeline.Agent.Thread,
+            1 + self.num_epilogue_load_threads
+            if cutlass.const_expr(self.efc.jit.async_load_atom)
+            else 2,
+        )
+        c_consumer_group = pipeline.CooperativeGroup(
+            pipeline.Agent.Thread,
+            len(self.epilogue_warp_id),
+        )
+        return pipeline.PipelineTmaAsync.create(
+            barrier_storage=barrier_storage,
+            num_stages=self.num_c_stage,
+            producer_group=c_producer_group,
+            consumer_group=c_consumer_group,
+            # Unlock the barrier when all the tensor bytes have been loaded.
+            tx_count=self.efc.jit.total_tma_load_bytes,
+            defer_sync=True,
+        )
+
+    def wait_for_accumulator(self):
+        """Wait until the accumulator registers of this subtile hold their values."""
+        cute.arch.fence_view_async_tmem_load()
+
+    @cute.jit
+    def _epilogue_subtile(
+        self,
+        warp_idx,
+        subtile_idx,
+        mma_tile_coord_mnl,
+        tTR_rAcc,
+        d_buffer,
+        c_pipeline,
+        c_pipeline_consumer_state,
+        d_pipeline,
+        epilogue_sync_barrier,
+    ):
+        """Run the epilogue on one subtile, whose accumulator is in ``tTR_rAcc``:
+        load the supplemental tensors, compute, store."""
+        # Wait for the staged supplemental loads (TMA and/or
+        # cp.async) on the single load pipeline.
+        if cutlass.const_expr(self.efc.kernel.smem_read):
+            c_pipeline.consumer_wait(c_pipeline_consumer_state)
+            mark_mlir("cpasync cons: waited")
+
+        # Load supplemental tensors from shared memory to register.
+        self.efc.kernel.load_tensors_from_smem_to_register(
+            c_pipeline_consumer_state.index
+        )
+
+        cute.arch.fence_proxy(
+            "async.shared",
+            space="cta",
+        )
+        if cutlass.const_expr(self.efc.kernel.smem_read):
+            # One lane releases the stage for the whole warp, so
+            # it waits for every lane's loads.
+            cute.arch.sync_warp()
+            c_pipeline.consumer_release(c_pipeline_consumer_state)
+            mark_mlir("cpasync cons: released")
+
+        #
+        # Perform epilogue op on accumulator.
+        #
+        retile_t2r_fragment = self.efc.kernel.retile_t2r_fragment
+        log(f"retile_t2r_fragment = {retile_t2r_fragment!s}")
+        # Use a SimpleNamespace to pass easily some local content as
+        # an extensible class compatible with CuTe DSL
+        # implementation.
+        epilogue_context = types.SimpleNamespace()
+        # Surface the cross-warp sync barrier so
+        # ``Tensor.reduce`` (called from the user
+        # epilogue body) can use it for the
+        # warpgroup-wide fold step.  Reusing the
+        # already-allocated ``epilogue_sync_barrier``
+        # (128-thread cooperative barrier across the 4
+        # epi warps) avoids spending a second hardware
+        # barrier slot for the reduce path.
+        epilogue_context.reduce_barrier = epilogue_sync_barrier
+        # Load the accumulator cast to the epi_dtype used to do all
+        # the computations in the epilogue.  Retile to the
+        # per-subtile layout the store path expects (R2S when there
+        # is a TMA D, T2R when all D are direct -- see
+        # ``copy_and_partition_supplemental_rmem_tensors`` for the
+        # selection logic).
+        # Surface the retiled register fragment before the
+        # ``.load()`` so ``Configuration.accum_split`` can take a
+        # strided view of it in layout space.
+        epilogue_context.acc_frag = retile_t2r_fragment(tTR_rAcc)
+        # The registers hold the accumulator only after this wait.
+        self.wait_for_accumulator()
+        epilogue_context.accum_split_across_lanes = (
+            self.efc.kernel.accum_split_across_lanes
+        )
+        epilogue_context.acc_vec = epilogue_context.acc_frag.load().to(self.epi_dtype)
+        # Surface the current subtile coordinates so a
+        # non-scalar ``Tensor.reduce`` can slice its
+        # per-subtile destination partition (the kept-axis
+        # addresses differ per subtile, unlike the scalar
+        # case's single address).
+        epilogue_context.subtile_idx = subtile_idx
+        epilogue_context.mma_tile_coord_mnl = mma_tile_coord_mnl
+        log(f"before retile_t2r_fragment, tTR_rAcc = {tTR_rAcc!s}")
+        log(f"retile_t2r_fragment(tTR_rAcc) = {retile_t2r_fragment(tTR_rAcc)!s}")
+        log(
+            f"retile_t2r_fragment(tTR_rAcc).load() = {retile_t2r_fragment(tTR_rAcc).load()!s}"
+        )
+        log(f"epilogue_context.acc_vec = {epilogue_context.acc_vec!s}")
+
+        # For direct-read tensors, fire the per-subtile
+        # GMEM->register copy that fills the register fragment
+        # ``load_setup`` will hand to the body via
+        # ``epilogue_context.load[name]``.
+        self.efc.kernel.load_direct_read_tensors_per_subtile(
+            mma_tile_coord_mnl, subtile_idx
+        )
+
+        # Execute the EFC epilogue.
+        self.efc.kernel.epilogue_computation(epilogue_context)
+
+        # For direct-write tensors, drain the register
+        # fragment the body just wrote into to GMEM.  This
+        # runs on every epilogue warp (each thread writes its
+        # own slice), independently of the TMA-store warp gate
+        # below.
+        self.efc.kernel.store_direct_written_tensors_per_subtile(
+            mma_tile_coord_mnl, subtile_idx
+        )
+
+        # Store the EFC written tensors to shared memory.
+        self.efc.kernel.store_written_tensors_to_smem(d_buffer)
+
+        # Fence and barrier to make sure shared memory store is visible to TMA store
+        cute.arch.fence_proxy(
+            "async.shared",
+            space="cta",
+        )
+        epilogue_sync_barrier.arrive_and_wait()
+
+        #
+        # TMA store D to global memory
+        #
+        if warp_idx == self.epilogue_warp_id[0]:
+            # Store with TMA the written EFC tensors to global memory.
+            self.efc.kernel.tma_store_written_tensors_to_gmem(d_buffer, subtile_idx)
+            # Fence and barrier to make sure shared memory store is visible to TMA store
+            d_pipeline.producer_commit()
+            d_pipeline.producer_acquire()
+
+        epilogue_sync_barrier.arrive_and_wait()
+
+    @cute.jit
+    def _load_supplemental_tensors(
+        self, tile_sched, work_tile, c_pipeline, tidx, epi_tile
+    ):
+        """The epilogue load warp: stage the supplemental reads of every tile
+        this CTA computes, one pipeline stage per subtile."""
+        # Create the tiled tensors to be loaded in the epilogue.
+        self.efc.kernel.create_epilogue_subtile_tensors(tidx, epi_tile)
+
+        c_pipeline_producer_state = pipeline.make_pipeline_state(
+            pipeline.PipelineUserType.Producer, self.num_c_stage
+        )
+
+        while work_tile.is_valid_tile:
+            # Get tile coord from tile scheduler
+            cur_tile_coord = work_tile.tile_idx
+            mma_tile_coord_mnl = (
+                cur_tile_coord[0] // (self.mma_tiler[0] // self.cta_tile_shape_mnk[0]),
+                cur_tile_coord[1],
+                cur_tile_coord[2],
+            )
+            # Prepare the EFC tensors to be loaded by the subtiles.
+            subtile_cnt = self.efc.kernel.prepare_tensor_load_for_subtiles(
+                mma_tile_coord_mnl,
+            )
+            if_debug(lambda: cute.printf("cpasync prod subtile_cnt={}\n", subtile_cnt))
+
+            # Assume the pipeline can work even in the case there is no
+            # tensor to load and so subtile_cnt is 0.
+            for subtile_idx in cutlass.range(subtile_cnt):
+                # Acquire an empty stage on the single load pipeline.
+                if cutlass.const_expr(self.efc.kernel.smem_read):
+                    c_pipeline.producer_acquire(c_pipeline_producer_state)
+
+                # Issue the loads.  TMA copies tie their byte completion to
+                # the stage barrier; cp.async copies are fenced per-thread
+                # just below.
+                self.efc.kernel.load_tensor_subtiles(
+                    subtile_idx, c_pipeline, c_pipeline_producer_state
+                )
+                mark_mlir("cpasync prod: loaded")
+
+                # End-of-stage producer arrival on the same barrier.  With
+                # cp.async every load-warp thread fences its own copies via
+                # ``cp_async_mbarrier_arrive_noinc`` (matching the
+                # ``1 + threads`` count); otherwise an elected plain arrive
+                # pairs with ``producer_acquire``'s ``arrive_and_expect_tx``
+                # (TMA hardware completion drives the tx-count side).
+                if cutlass.const_expr(self.efc.kernel.smem_read):
+                    if cutlass.const_expr(self.efc.jit.async_load_atom):
+                        cute.arch.cp_async_mbarrier_arrive_noinc(
+                            c_pipeline.producer_get_barrier(c_pipeline_producer_state)
+                        )
+                    else:
+                        with cute.arch.elect_one():
+                            cute.arch.mbarrier_arrive(
+                                c_pipeline.producer_get_barrier(
+                                    c_pipeline_producer_state
+                                )
+                            )
+
+                c_pipeline_producer_state.advance()
+
+            #
+            # Advance to next tile
+            #
+            tile_sched.advance_to_next_work()
+            work_tile = tile_sched.get_current_work()
+
+        #
+        # Wait for the load buffer to be empty.
+        #
+        c_pipeline.producer_tail(c_pipeline_producer_state)
+
     # GPU device kernel
     @cute.kernel
     def kernel(
@@ -2247,10 +2508,10 @@ class DenseGemmEFC:
         cluster_layout_vmnk: cute.Layout,
         a_smem_layout_staged: cute.ComposedLayout,
         b_smem_layout_staged: cute.ComposedLayout,
+        mainloop_sf_parameters: tuple,
         epi_tile: cute.Tile,
         tile_sched_params: PersistentTileSchedulerParams,
         supplemental_parameters: tuple,
-        mainloop_sf_parameters: tuple,
     ):
         """
         GPU device kernel performing the Persistent batched GEMM computation.
@@ -2307,8 +2568,6 @@ class DenseGemmEFC:
         #
         # Alloc and init: a+b full/empty, accumulator full/empty, tensor memory dealloc barrier
         #
-        self.buffer_align_bytes = 1024
-
         # Define shared storage for kernel
         @cute.struct
         class SharedStorage:
@@ -2347,12 +2606,12 @@ class DenseGemmEFC:
             sSFA = self.smem.allocate_tensor(
                 element_type=self.sf_dtype,
                 layout=sfa_smem_layout_staged,
-                byte_alignment=self.buffer_align_bytes,
+                byte_alignment=self.sf_align_bytes,
             )
             sSFB = self.smem.allocate_tensor(
                 element_type=self.sf_dtype,
                 layout=sfb_smem_layout_staged,
-                byte_alignment=self.buffer_align_bytes,
+                byte_alignment=self.sf_align_bytes,
             )
 
         # Allocate the shared memory for all the supplemental tensors.
@@ -2389,33 +2648,7 @@ class DenseGemmEFC:
             defer_sync=True,
         )
 
-        # Single load pipeline for every staged supplemental read, TMA and/or
-        # cp.async.  The full-barrier arrival count is the producer's
-        # end-of-stage arrival plus, when cp.async is present, one per load-warp
-        # thread -- each cp.async thread fences its own copies via
-        # ``cp_async_mbarrier_arrive_noinc`` while TMA byte completion drives the
-        # tx-count side.  A pure-TMA read keeps the 2-arrival count
-        # (``arrive_and_expect_tx`` plus an elected end-of-stage arrive that lets
-        # the consumer wait unconditionally even on zero-byte stages).
-        c_producer_group = pipeline.CooperativeGroup(
-            pipeline.Agent.Thread,
-            1 + self.num_epilogue_load_threads
-            if cutlass.const_expr(self.efc.jit.async_load_atom)
-            else 2,
-        )
-        c_consumer_group = pipeline.CooperativeGroup(
-            pipeline.Agent.Thread,
-            len(self.epilogue_warp_id),
-        )
-        c_pipeline = pipeline.PipelineTmaAsync.create(
-            barrier_storage=storage.c_full_mbar_ptr.data_ptr(),
-            num_stages=self.num_c_stage,
-            producer_group=c_producer_group,
-            consumer_group=c_consumer_group,
-            # Unlock the barrier when all the tensor bytes have been loaded.
-            tx_count=self.efc.jit.total_tma_load_bytes,
-            defer_sync=True,
-        )
+        c_pipeline = self._make_load_pipeline(storage.c_full_mbar_ptr.data_ptr())
 
         tmem_alloc_barrier = pipeline.NamedBarrier(
             barrier_id=self.tmem_alloc_sync_bar_id,
@@ -3046,127 +3279,18 @@ class DenseGemmEFC:
                     log(f"cute.copy tTR_tAcc_mn = {tTR_tAcc_mn!s}")
                     log(f"cute.copy tTR_rAcc = {tTR_rAcc!s}")
 
-                    # Wait for the staged supplemental loads (TMA and/or
-                    # cp.async) on the single load pipeline.
-                    if cutlass.const_expr(self.efc.kernel.smem_read):
-                        c_pipeline.consumer_wait(c_pipeline_consumer_state)
-                        mark_mlir("cpasync cons: waited")
-
-                    # Load supplemental tensors from shared memory to register.
-                    self.efc.kernel.load_tensors_from_smem_to_register(
-                        c_pipeline_consumer_state.index
+                    self._epilogue_subtile(
+                        warp_idx,
+                        subtile_idx,
+                        mma_tile_coord_mnl,
+                        tTR_rAcc,
+                        (num_prev_subtiles + subtile_idx) % self.num_d_stage,
+                        c_pipeline,
+                        c_pipeline_consumer_state,
+                        d_pipeline,
+                        epilogue_sync_barrier,
                     )
-
-                    cute.arch.fence_proxy(
-                        "async.shared",
-                        space="cta",
-                    )
-                    if cutlass.const_expr(self.efc.kernel.smem_read):
-                        # One lane releases the stage for the whole warp, so
-                        # it waits for every lane's loads.
-                        cute.arch.sync_warp()
-                        c_pipeline.consumer_release(c_pipeline_consumer_state)
-                        mark_mlir("cpasync cons: released")
-
-                    # Advance pipeline states
                     c_pipeline_consumer_state.advance()
-
-                    #
-                    # Perform epilogue op on accumulator.
-                    #
-                    retile_t2r_fragment = self.efc.kernel.retile_t2r_fragment
-                    log(f"retile_t2r_fragment = {retile_t2r_fragment!s}")
-                    # Use a SimpleNamespace to pass easily some local content as
-                    # an extensible class compatible with CuTe DSL
-                    # implementation.
-                    epilogue_context = types.SimpleNamespace()
-                    # Surface the cross-warp sync barrier so
-                    # ``Tensor.reduce`` (called from the user
-                    # epilogue body) can use it for the
-                    # warpgroup-wide fold step.  Reusing the
-                    # already-allocated ``epilogue_sync_barrier``
-                    # (128-thread cooperative barrier across the 4
-                    # epi warps) avoids spending a second hardware
-                    # barrier slot for the reduce path.
-                    epilogue_context.reduce_barrier = epilogue_sync_barrier
-                    # Load the accumulator cast to the epi_dtype used to do all
-                    # the computations in the epilogue.  Retile to the
-                    # per-subtile layout the store path expects (R2S when there
-                    # is a TMA D, T2R when all D are direct -- see
-                    # ``copy_and_partition_supplemental_rmem_tensors`` for the
-                    # selection logic).
-                    # Surface the retiled register fragment before the
-                    # ``.load()`` so ``Configuration.accum_split`` can take a
-                    # strided view of it in layout space.
-                    epilogue_context.acc_frag = retile_t2r_fragment(tTR_rAcc)
-                    # The registers hold the accumulator only after this wait.
-                    cute.arch.fence_view_async_tmem_load()
-                    epilogue_context.accum_split_across_lanes = (
-                        self.efc.kernel.accum_split_across_lanes
-                    )
-                    epilogue_context.acc_vec = epilogue_context.acc_frag.load().to(
-                        self.epi_dtype
-                    )
-                    # Surface the current subtile coordinates so a
-                    # non-scalar ``Tensor.reduce`` can slice its
-                    # per-subtile destination partition (the kept-axis
-                    # addresses differ per subtile, unlike the scalar
-                    # case's single address).
-                    epilogue_context.subtile_idx = subtile_idx
-                    epilogue_context.mma_tile_coord_mnl = mma_tile_coord_mnl
-                    log(f"before retile_t2r_fragment, tTR_rAcc = {tTR_rAcc!s}")
-                    log(
-                        f"retile_t2r_fragment(tTR_rAcc) = {retile_t2r_fragment(tTR_rAcc)!s}"
-                    )
-                    log(
-                        f"retile_t2r_fragment(tTR_rAcc).load() = {retile_t2r_fragment(tTR_rAcc).load()!s}"
-                    )
-                    log(f"epilogue_context.acc_vec = {epilogue_context.acc_vec!s}")
-
-                    # For direct-read tensors, fire the per-subtile
-                    # GMEM->register copy that fills the register fragment
-                    # ``load_setup`` will hand to the body via
-                    # ``epilogue_context.load[name]``.
-                    self.efc.kernel.load_direct_read_tensors_per_subtile(
-                        mma_tile_coord_mnl, subtile_idx
-                    )
-
-                    # Execute the EFC epilogue.
-                    self.efc.kernel.epilogue_computation(epilogue_context)
-                    d_buffer = (num_prev_subtiles + subtile_idx) % self.num_d_stage
-
-                    # For direct-write tensors, drain the register
-                    # fragment the body just wrote into to GMEM.  This
-                    # runs on every epilogue warp (each thread writes its
-                    # own slice), independently of the TMA-store warp gate
-                    # below.
-                    self.efc.kernel.store_direct_written_tensors_per_subtile(
-                        mma_tile_coord_mnl, subtile_idx
-                    )
-
-                    # Store the EFC written tensors to shared memory.
-                    self.efc.kernel.store_written_tensors_to_smem(d_buffer)
-
-                    # Fence and barrier to make sure shared memory store is visible to TMA store
-                    cute.arch.fence_proxy(
-                        "async.shared",
-                        space="cta",
-                    )
-                    epilogue_sync_barrier.arrive_and_wait()
-
-                    #
-                    # TMA store D to global memory
-                    #
-                    if warp_idx == self.epilogue_warp_id[0]:
-                        # Store with TMA the written EFC tensors to global memory.
-                        self.efc.kernel.tma_store_written_tensors_to_gmem(
-                            d_buffer, subtile_idx
-                        )
-                        # Fence and barrier to make sure shared memory store is visible to TMA store
-                        d_pipeline.producer_commit()
-                        d_pipeline.producer_acquire()
-
-                    epilogue_sync_barrier.arrive_and_wait()
 
                 # Flush the per-CTA SMEM fold buffers (accumulated across
                 # all subtiles) to global memory -- one global atomic per
@@ -3205,77 +3329,9 @@ class DenseGemmEFC:
         # Specialized epilogue load warp
         #
         if warp_idx == self.epilogue_load_warp_id:
-            # Create the tiled tensors to be loaded in the epilogue.
-            self.efc.kernel.create_epilogue_subtile_tensors(tidx, epi_tile)
-
-            c_pipeline_producer_state = pipeline.make_pipeline_state(
-                pipeline.PipelineUserType.Producer, self.num_c_stage
+            self._load_supplemental_tensors(
+                tile_sched, work_tile, c_pipeline, tidx, epi_tile
             )
-
-            while work_tile.is_valid_tile:
-                # Get tile coord from tile scheduler
-                cur_tile_coord = work_tile.tile_idx
-                mma_tile_coord_mnl = (
-                    cur_tile_coord[0] // cute.size(tiled_mma.thr_id.shape),
-                    cur_tile_coord[1],
-                    cur_tile_coord[2],
-                )
-                # Prepare the EFC tensors to be loaded by the subtiles.
-                subtile_cnt = self.efc.kernel.prepare_tensor_load_for_subtiles(
-                    mma_tile_coord_mnl,
-                )
-                if_debug(
-                    lambda: cute.printf("cpasync prod subtile_cnt={}\n", subtile_cnt)
-                )
-
-                # Assume the pipeline can work even in the case there is no
-                # tensor to load and so subtile_cnt is 0.
-                for subtile_idx in cutlass.range(subtile_cnt):
-                    # Acquire an empty stage on the single load pipeline.
-                    if cutlass.const_expr(self.efc.kernel.smem_read):
-                        c_pipeline.producer_acquire(c_pipeline_producer_state)
-
-                    # Issue the loads.  TMA copies tie their byte completion to
-                    # the stage barrier; cp.async copies are fenced per-thread
-                    # just below.
-                    self.efc.kernel.load_tensor_subtiles(
-                        subtile_idx, c_pipeline, c_pipeline_producer_state
-                    )
-                    mark_mlir("cpasync prod: loaded")
-
-                    # End-of-stage producer arrival on the same barrier.  With
-                    # cp.async every load-warp thread fences its own copies via
-                    # ``cp_async_mbarrier_arrive_noinc`` (matching the
-                    # ``1 + threads`` count); otherwise an elected plain arrive
-                    # pairs with ``producer_acquire``'s ``arrive_and_expect_tx``
-                    # (TMA hardware completion drives the tx-count side).
-                    if cutlass.const_expr(self.efc.kernel.smem_read):
-                        if cutlass.const_expr(self.efc.jit.async_load_atom):
-                            cute.arch.cp_async_mbarrier_arrive_noinc(
-                                c_pipeline.producer_get_barrier(
-                                    c_pipeline_producer_state
-                                )
-                            )
-                        else:
-                            with cute.arch.elect_one():
-                                cute.arch.mbarrier_arrive(
-                                    c_pipeline.producer_get_barrier(
-                                        c_pipeline_producer_state
-                                    )
-                                )
-
-                    c_pipeline_producer_state.advance()
-
-                #
-                # Advance to next tile
-                #
-                tile_sched.advance_to_next_work()
-                work_tile = tile_sched.get_current_work()
-
-            #
-            # Wait for the load buffer to be empty.
-            #
-            c_pipeline.producer_tail(c_pipeline_producer_state)
 
     # The copy/partition helpers live in `_helpers.py` and are
     # bound here as class attributes; Python's descriptor protocol
@@ -3306,32 +3362,14 @@ class DenseGemmEFC:
         """
         return self.mma_tiler[attributes.kept_tile_axis]
 
-    def compute_stages(self) -> None:
-        """Compute and set the number of stages for A/B/C/D operands.
-
-        Uses instance attributes to compute and assign:
-        `self.num_acc_stage`, `self.num_ab_stage`, `self.num_c_stage`,
-        and `self.num_d_stage`.
-        """
-        # Defaults
-        self.num_acc_stage = 2
-        # To read the tensors needed for the epilogue:
-        self.num_c_stage = 2
-        # To write the tensors produced by the epilogue:
-        self.num_d_stage = 2
-        self._fit_acc_stages_to_tmem()
-
-        # Calculate smem layout and size for one stage of A, B, C, and D
+    def _ab_bytes_per_stage(self) -> int:
+        """SMEM bytes of one stage of A and B, and of their scale factors."""
         a_smem_layout_stage_one = sm100_utils.make_smem_layout_a(
             self._tiled_mma, self.mma_tiler, self.a_dtype, 1
         )
         b_smem_layout_staged_one = sm100_utils.make_smem_layout_b(
             self._tiled_mma, self.mma_tiler, self.b_dtype, 1
         )
-
-        # Get the contribution from the tensors used in the EFC.
-        self.efc.jit.compute_stage()
-
         ab_bytes_per_stage = cute.size_in_bytes(
             self.a_dtype, a_smem_layout_stage_one
         ) + cute.size_in_bytes(self.b_dtype, b_smem_layout_staged_one)
@@ -3348,7 +3386,33 @@ class DenseGemmEFC:
                     self._tiled_mma, self.mma_tiler, self.sf_vec_size, 1
                 ),
             )
-        mbar_helpers_bytes = 1024
+        return ab_bytes_per_stage
+
+    def compute_stages(self) -> None:
+        """Compute and set the number of stages for A/B/C/D operands.
+
+        Uses instance attributes to compute and assign:
+        `self.num_acc_stage`, `self.num_ab_stage`, `self.num_c_stage`,
+        and `self.num_d_stage`.
+        """
+        # Defaults
+        self.num_acc_stage = 2
+        # To read the tensors needed for the epilogue:
+        self.num_c_stage = 2
+        # To write the tensors produced by the epilogue:
+        self.num_d_stage = 2
+        self._fit_acc_stages_to_tmem()
+
+        # Get the contribution from the tensors used in the EFC.
+        self.efc.jit.compute_stage()
+
+        ab_bytes_per_stage = self._ab_bytes_per_stage()
+        # The pipelines' barriers, and what aligning the buffers may cost.
+        fixed_bytes = (
+            1024
+            + _max_padding_in_bytes(ab_bytes_per_stage, self.buffer_align_bytes)
+            + self.efc.jit.smem_padding_bytes
+        )
         # Contribution from the tensors loaded in the EFC.
         c_bytes_per_stage = self.efc.jit.smem_size_in_bytes_of_read_tensors()
         c_bytes = c_bytes_per_stage * self.num_c_stage
@@ -3363,7 +3427,7 @@ class DenseGemmEFC:
         # Calculate A/B stages
         self.num_ab_stage = (
             self.smem_capacity // self.occupancy
-            - (mbar_helpers_bytes + c_bytes + d_bytes + tile_buffer_bytes)
+            - (fixed_bytes + c_bytes + d_bytes + tile_buffer_bytes)
         ) // ab_bytes_per_stage
         log(f"{common_efc.TAB}{self.num_ab_stage = }")
 
@@ -3377,8 +3441,7 @@ class DenseGemmEFC:
             self.num_d_stage += (
                 self.smem_capacity
                 - self.occupancy * ab_bytes_per_stage * self.num_ab_stage
-                - self.occupancy
-                * (mbar_helpers_bytes + c_bytes + d_bytes + tile_buffer_bytes)
+                - self.occupancy * (fixed_bytes + c_bytes + d_bytes + tile_buffer_bytes)
             ) // (self.occupancy * d_bytes_per_stage)
         log(f"{common_efc.TAB}new {self.num_d_stage = }")
 
@@ -4007,9 +4070,11 @@ class DenseGemmEFC:
     def check_arguments(self, a, b, *arguments):
         """Check the arguments of one call of the compiled kernel.
 
-        :raises ValueError: If TMA cannot address a tensor, or an
-            ``accum_split`` does not divide the output's N.
+        :raises ValueError: If an operand is empty, TMA cannot address a tensor,
+            or an ``accum_split`` does not divide the output's N.
         """
+        if 0 in (*a.shape, *b.shape):
+            raise ValueError(f"A and B must not be empty; got {a.shape}, {b.shape}.")
         num_parts = self.efc.accum_split_factor
         if num_parts is not None and b.shape[0] % num_parts != 0:
             raise ValueError(

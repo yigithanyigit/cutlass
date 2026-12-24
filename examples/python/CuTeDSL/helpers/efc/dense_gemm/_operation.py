@@ -64,7 +64,9 @@ def check_tma_strides(name, tensor):
     if 1 not in tensor.stride:
         raise ValueError(f"TMA needs tensor '{name}' to be contiguous along one mode.")
     if tensor.data_ptr % 16 != 0:
-        raise ValueError(f"TMA needs tensor '{name}' to start at a multiple of 16 bytes.")
+        raise ValueError(
+            f"TMA needs tensor '{name}' to start at a multiple of 16 bytes."
+        )
     for extent, stride in zip(tensor.shape, tensor.stride):
         # The stride of a mode of extent 1 is never used.
         if extent > 1 and stride > 1 and stride * bits % 128 != 0:
@@ -101,6 +103,13 @@ class _DenseGemmEFCKernelBase(common_efc.EFC.Kernel):
     in ``dense_gemm.sm100._operation``) inherit from this and add
     arch-specific methods.
     """
+
+    def partition_output_tile(self, tiled):
+        """This CTA's part of an ``(bM, bN, ...)`` MMA tile of an output-shaped
+        tensor, as ``((ATOM_M, MMA_M), (ATOM_N, MMA_N), ...)``."""
+        return transform_partitioned_tensor_layout(
+            self.operation.thr_mma.partition_C(tiled)
+        )
 
     def partition_global_tensor(self, tensor_name, source):
         """Tile one supplemental tensor by the MMA tiler, per CTA tile.
@@ -140,9 +149,7 @@ class _DenseGemmEFCKernelBase(common_efc.EFC.Kernel):
         g_mnl = cutlass.cute.local_tile(source, tiler, (None, None, None))
         log(f"Kernel.partition_global_tensor: g_mnl[{tensor_name}] = {g_mnl!s}")
         # ((ATOM_M, MMA_M), (ATOM_N, MMA_N), loopM, loopN, loopL)
-        tiled = transform_partitioned_tensor_layout(
-            self.operation.thr_mma.partition_C(g_mnl)
-        )
+        tiled = self.partition_output_tile(g_mnl)
         if num_parts is not None:
             # ((bM, 1), ((num_parts, bN // num_parts), 1), loopM, loopN, loopL):
             # slice the stride-0 leaf at 0, which flattens the two tile
@@ -219,9 +226,7 @@ class _DenseGemmEFCKernelBase(common_efc.EFC.Kernel):
         )
         # ((ATOM_M, MMA_M), (ATOM_N, MMA_N), loopM, loopN, loopL), MMA-folded
         # like the supplemental tensors (see partition_global_tensors_for_tiled_mma).
-        self.tCcC = transform_partitioned_tensor_layout(
-            self.operation.thr_mma.partition_C(cC_mnl)
-        )
+        self.tCcC = self.partition_output_tile(cC_mnl)
 
     def partition_tile_buffer(self, smem_buffer, axis, thr_copy_t2r, epi_tile):
         """Partition a per-CTA SMEM buffer that holds one element per
@@ -240,9 +245,7 @@ class _DenseGemmEFCKernelBase(common_efc.EFC.Kernel):
             smem_buffer.iterator,
             cutlass.cute.make_layout(tile_mn, stride=(1, 0) if axis == 0 else (0, 1)),
         )
-        tiled = transform_partitioned_tensor_layout(
-            self.operation.thr_mma.partition_C(view)
-        )
+        tiled = self.partition_output_tile(view)
         partition = thr_copy_t2r.partition_D(cutlass.cute.flat_divide(tiled, epi_tile))
         return cutlass.cute.group_modes(partition, 3, cutlass.cute.rank(partition))
 
@@ -374,9 +377,7 @@ class _DenseGemmEFCKernelBase(common_efc.EFC.Kernel):
                 return
             if attributes.degenerate_to_scalar:
                 epilogue_context.reduce[tensor_name] = self.parameter[tensor_name]
-                epilogue_context.reduce_smem[tensor_name] = self.smem_tile[
-                    tensor_name
-                ]
+                epilogue_context.reduce_smem[tensor_name] = self.smem_tile[tensor_name]
                 log(
                     f"Kernel.epilogue_computation reduce_destination_setup scalar: "
                     f"{tensor_name} = {self.parameter[tensor_name]!s}"
