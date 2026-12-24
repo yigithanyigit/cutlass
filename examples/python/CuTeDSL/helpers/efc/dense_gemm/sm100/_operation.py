@@ -54,7 +54,7 @@ from helpers.static_persistent_tile_scheduler import (
 )
 
 from . import _helpers
-from .._operation import _DenseGemmEFCKernelBase
+from .._operation import CompiledGemm, _DenseGemmEFCKernelBase, check_tma_strides
 
 """
 Common base infrastructure for high-performance persistent batched dense GEMM with custom epilogue fusion
@@ -3670,64 +3670,6 @@ class DenseGemmEFC:
                 f"Both dimensions must be powers of 2"
             )
 
-    def check_valid_tensor_alignment(
-        self,
-        m: int,
-        n: int,
-        k: int,
-        l: int,
-        a_dtype: type[cutlass.Numeric],
-        b_dtype: type[cutlass.Numeric],
-        d_dtype: type[cutlass.Numeric],
-        a_major: str,
-        b_major: str,
-        cd_major: str,
-    ):
-        """
-        Check if the tensor alignment is valid
-
-        :param m: The number of rows in the A tensor
-        :type m: int
-        :param n: The number of columns in the B tensor
-        :type n: int
-        :param k: The number of columns in the A tensor
-        :type k: int
-        :param l: The number of columns in the C tensor
-        :type l: int
-        :param a_dtype: The data type of the A operand
-        :type a_dtype: type[cutlass.Numeric]
-        :param b_dtype: The data type of the B operand
-        :type b_dtype: type[cutlass.Numeric]
-        :param d_dtype: The data type of the D tensor
-        :type d_dtype: type[cutlass.Numeric]
-        :param a_major: The major axis of the A tensor
-        :type a_major: str
-        :param b_major: The major axis of the B tensor
-        :type b_major: str
-        :param cd_major: The major axis of the C/D tensor
-        :type cd_major: str
-
-        :raises ValueError: If the tensor alignment is invalid
-        """
-
-        def check_contiguous_16B_alignment(
-            dtype, is_mode0_major, tensor_shape, tensor_name
-        ):
-            major_mode_idx = 0 if is_mode0_major else 1
-            num_major_elements = tensor_shape[major_mode_idx]
-            num_contiguous_elements = 16 * 8 // dtype.width
-            if num_major_elements % num_contiguous_elements != 0:
-                raise ValueError(
-                    f"Invalid alignment for tensor {tensor_name}. "
-                    f"Major dimension has {num_major_elements} elements, "
-                    f"but requires alignment to {num_contiguous_elements} elements (16 bytes). "
-                    f"Dtype: {dtype}, width: {dtype.width} bits"
-                )
-
-        check_contiguous_16B_alignment(a_dtype, a_major == "m", (m, k, l), "A")
-        check_contiguous_16B_alignment(b_dtype, b_major == "n", (n, k, l), "B")
-        check_contiguous_16B_alignment(d_dtype, cd_major == "m", (m, n, l), "D")
-
     def check_implementable(self, a: cute.Tensor, b: cute.Tensor, d: cute.Tensor):
         """Check if the given tensors can be implemented by this kernel.
 
@@ -3740,16 +3682,6 @@ class DenseGemmEFC:
 
         :raises CantImplementError: If the configuration is not implementable
         """
-        m, n, k, l = a.shape[0], b.shape[0], a.shape[1], a.shape[2]
-
-        # infer a_major, b_major, cd_major
-        is_m_major_a = cutlass.tensor_utils.LayoutEnum.from_tensor(a).is_m_major_a()
-        is_n_major_b = cutlass.tensor_utils.LayoutEnum.from_tensor(b).is_n_major_b()
-        is_m_major_d = cutlass.tensor_utils.LayoutEnum.from_tensor(d).is_m_major_c()
-        a_major = "m" if is_m_major_a else "k"
-        b_major = "n" if is_n_major_b else "k"
-        cd_major = "m" if is_m_major_d else "n"
-
         try:
             sm100_utils.check_int8_mma_arch(a.element_type)
             sm100_utils.check_int8_mma_arch(b.element_type)
@@ -3761,19 +3693,9 @@ class DenseGemmEFC:
             # Check mma tile shape and cluster shape (raises ValueError if invalid)
             self.check_valid_mma_tiler_and_cluster_shape(a.element_type, b.element_type)
 
-            # Check problem shape for load/store alignment (raises ValueError if invalid)
-            self.check_valid_tensor_alignment(
-                m,
-                n,
-                k,
-                l,
-                a.element_type,
-                b.element_type,
-                d.element_type,
-                a_major,
-                b_major,
-                cd_major,
-            )
+            # Check that TMA can address the tensors (raises ValueError if not)
+            for name, tensor in (("A", a), ("B", b), ("D", d)):
+                check_tma_strides(name, tensor)
         except (ValueError, cutlass.testing.CantImplementError) as e:
             raise cutlass.testing.CantImplementError(f"Configuration error: {e}")
 
@@ -4086,14 +4008,45 @@ class DenseGemmEFC:
         :param compiler_options: Keyword arguments passed to the CuTe DSL compiler. Only "options" is supported for now.
         :return: Compiled callable function that executes the GEMM with the same signature.
         """
-        self.efc.compile(*supplemental_arguments)
-        compiled = cutlass.cute.compile(
-            self,
-            a_tensor,
-            b_tensor,
+        return self._compile(
+            (a_tensor, b_tensor),
             max_active_clusters,
             current_stream,
-            *supplemental_arguments,
-            **compiler_options,
+            supplemental_arguments,
+            compiler_options,
         )
-        return compiled
+
+    def _compile(
+        self, operands, max_active_clusters, stream, supplemental_arguments, options
+    ):
+        """Shared body of ``compile``; ``operands`` are the mainloop's tensors."""
+        self.efc.compile(*supplemental_arguments)
+        self.check_arguments(*operands, stream, *supplemental_arguments)
+        kernel = cutlass.cute.compile(
+            self,
+            *operands,
+            max_active_clusters,
+            stream,
+            *supplemental_arguments,
+            **options,
+        )
+        return CompiledGemm(kernel, self.check_arguments)
+
+    def check_arguments(self, a, b, *arguments):
+        """Check the arguments of one call of the compiled kernel.
+
+        :raises ValueError: If TMA cannot address a tensor, or an
+            ``accum_split`` does not divide the output's N.
+        """
+        num_parts = self.efc.accum_split_factor
+        if num_parts is not None and b.shape[0] % num_parts != 0:
+            raise ValueError(
+                f"accum_split({num_parts}) needs an output N that is a multiple "
+                f"of {num_parts}, got {b.shape[0]}."
+            )
+        check_tma_strides("A", a)
+        check_tma_strides("B", b)
+        names = self.efc.epilogue_parameter_names
+        for name, argument in zip(names, arguments[-len(names) :]):
+            if name in self.efc.tma_parameter_names:
+                check_tma_strides(name, argument)

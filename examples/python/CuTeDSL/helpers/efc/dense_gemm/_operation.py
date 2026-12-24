@@ -50,6 +50,47 @@ import helpers.efc as common_efc
 from helpers.efc import log, trace_in_mlir
 
 
+def check_tma_strides(name, tensor):
+    """Check that TMA can address every element of ``tensor``.
+
+    TMA moves runs of adjacent elements and takes the other strides in units of
+    16 bytes, silently dropping the remainder, so any other layout would be read
+    or written at the wrong addresses.
+
+    :raises ValueError: If the tensor has no contiguous mode, or its address or
+        another stride is not a multiple of 16 bytes.
+    """
+    bits = tensor.element_type.width
+    if 1 not in tensor.stride:
+        raise ValueError(f"TMA needs tensor '{name}' to be contiguous along one mode.")
+    if tensor.data_ptr % 16 != 0:
+        raise ValueError(f"TMA needs tensor '{name}' to start at a multiple of 16 bytes.")
+    for extent, stride in zip(tensor.shape, tensor.stride):
+        # The stride of a mode of extent 1 is never used.
+        if extent > 1 and stride > 1 and stride * bits % 128 != 0:
+            raise ValueError(
+                f"TMA needs strides of a multiple of 16 bytes, but tensor '{name}' "
+                f"of shape {tuple(tensor.shape)} has one of {stride * bits / 8:g} "
+                f"bytes."
+            )
+
+
+class CompiledGemm:
+    """A compiled EFC kernel that checks its arguments on every call, since one
+    kernel serves many sizes.  Everything else is the compiled kernel's own."""
+
+    def __init__(self, kernel, check_arguments):
+        self._kernel = kernel
+        self._check_arguments = check_arguments
+
+    def __call__(self, *args):
+        self._check_arguments(*args)
+        return self._kernel(*args)
+
+    def __getattr__(self, name):
+        return getattr(self._kernel, name)
+
+
 class _DenseGemmEFCKernelBase(common_efc.EFC.Kernel):
     """Arch-neutral methods shared across all dense-GEMM EFC kernel
     companions.

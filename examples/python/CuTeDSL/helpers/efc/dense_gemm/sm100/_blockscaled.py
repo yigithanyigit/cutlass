@@ -149,19 +149,18 @@ class DenseGemmEFCBlockScaled(DenseGemmEFC):
         The compiled callable takes
         ``(a, b, sfa, sfb, stream, *supplemental_arguments)``.
         """
-        self.check_valid_scale_factor_sizes(a_tensor, b_tensor, sfa_tensor, sfb_tensor)
-        self.efc.compile(*supplemental_arguments)
-        return cutlass.cute.compile(
-            self,
-            a_tensor,
-            b_tensor,
-            sfa_tensor,
-            sfb_tensor,
+        return self._compile(
+            (a_tensor, b_tensor, sfa_tensor, sfb_tensor),
             max_active_clusters,
             current_stream,
-            *supplemental_arguments,
-            **compiler_options,
+            supplemental_arguments,
+            compiler_options,
         )
+
+    def check_arguments(self, a, b, sfa, sfb, *arguments):
+        """See ``DenseGemmEFC.check_arguments``; also checks the scale buffers."""
+        self.check_valid_scale_factor_sizes(a, b, sfa, sfb)
+        super().check_arguments(a, b, *arguments)
 
     def check_valid_dtypes(
         self,

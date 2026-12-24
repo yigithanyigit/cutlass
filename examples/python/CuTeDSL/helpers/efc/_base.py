@@ -67,7 +67,7 @@ from ._helpers import (
     trace_in_mlir,
 )
 from ._phase import Phase
-from ._tensor import Tensor, _RemapModesAccessor
+from ._tensor import Tensor, Transport, _RemapModesAccessor
 
 """
 CUTLASS EFC Framework
@@ -709,6 +709,14 @@ class EFC(typing.Generic[JITT, KernelT]):
         log(f"{TAB}{self.read_tensor_names = }")
         log(f"{TAB}{self.written_tensor_names = }")
         log(f"{TAB}{self.remapped_tensor_names = }")
+        # The epilogue parameters whose tensors TMA moves.
+        self.tma_parameter_names = {
+            self.parameter_attributes[name].mapped_source or name
+            for name in self.used_tensor_names
+            if self.parameter_attributes[name].transport is Transport.TMA
+            and self.parameter_attributes[name].reduce_op is None
+            and not self.parameter_attributes[name].degenerate_to_scalar
+        }
 
         # Validate reduce destinations: each one must resolve to a
         # single-element source tensor.  The user-facing API already
