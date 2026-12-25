@@ -141,7 +141,7 @@ def check_shapes(parameter_attributes, supplemental, shape_mnl):
 def check_block_scales(name, scales, output_name, output, shape_mnl):
     """Check that the epilogue can write the block scales of ``output`` to ``scales``.
 
-    :param shape_mnl: The shape of the GEMM's output.
+    :param shape_mnl: The shape of the output.
     :raises ValueError: If the output's type or N cannot have block scales, or
         the buffer has another type or size.
     """
@@ -840,6 +840,8 @@ class _DenseGemmEFCKernelBase(common_efc.EFC.Kernel):
     ):
         """Write the block scales of ``value``, which the epilogue stores to
         ``tensor_name``, and return ``value`` divided by them."""
+        partition = self.block_partitions[tensor_name]
+        rows, columns, batches = self.output_shape_mnl
         # This subtile's output stage is free until the codes are stored to it.
         stage = self.smem_written[tensor_name][(None, None, epilogue_context.d_buffer)]
         scratch = cutlass.cute.make_tensor(
@@ -853,9 +855,9 @@ class _DenseGemmEFCKernelBase(common_efc.EFC.Kernel):
             self.parameter[scales_name],
             norm_constant,
             self.efc.jit.tensor_dtype[tensor_name],
-            self.block_partitions[tensor_name],
+            partition,
             self.subtile_coordinates(epilogue_context),
-            self.output_shape_mnl,
+            (rows, columns // partition.num_parts, batches),
             self.epi_tidx,
             32 * len(self.operation.epilogue_warp_id),
             scratch,

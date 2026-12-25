@@ -2199,6 +2199,11 @@ code is in `_block_scales.py` and does the steps of C++ EVT's
 `norm_constant` keeps the scales in the range of their type (E4M3 ends at 448).  The
 value of an element is `code * scale / norm`.
 
+An output of `accum_split` parts can have block scales too, such as a gated activation
+that the next GEMM reads.  Its blocks are columns of the output, so a block of 32 needs 64
+columns of the accumulator, and the subtile becomes wider where it would cut one.  SM120
+refuses this: its subtile is always 32 columns.
+
 **Who holds a block.**  `partition_blocks` reads the thread-value layout at trace
 time.  Elements in one thread's registers fold there.  When neighbour lanes hold parts
 of a block they fold with shuffles, and warps fold through SMEM.  On SM100 a thread

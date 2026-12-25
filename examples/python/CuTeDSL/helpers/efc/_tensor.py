@@ -1148,11 +1148,6 @@ class Tensor:
 
     def _record_scales(self, scales):
         """Record that ``scales`` receives this tensor's block scales."""
-        if self.attributes.accum_split_parts is not None:
-            raise ValueError(
-                f"Tensor '{self.name}' is stored from accum_split parts, which "
-                f"cannot have block scales."
-            )
         if self.attributes.mapped_source or scales.attributes.mapped_source:
             raise ValueError(
                 f"Tensor '{self.name}' has block scales: remap neither it nor them."

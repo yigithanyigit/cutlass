@@ -510,6 +510,26 @@ def quantized_and_transposed(m, n, fmt, scale, level):
     return Case(epilogue, [d, scales, aux, direct, alpha], check)
 
 
+def quantized_swiglu(m, n, fmt, scale, level):
+    """Catches scales of the accumulator's columns instead of the output's, which has half
+    of them, and a block that a subtile cuts."""
+
+    def epilogue(efc_config, D, scales, alpha):
+        gate, up = efc_config.accum_split(2, efc_config.accum() * alpha)
+        D.store(up * efc_config.silu(gate), scales=scales)
+
+    d, scales = block_scaled_output(m, n // 2, fmt)
+    alpha = _as_fp32(scale)
+
+    def reference(x):
+        return _swiglu(x[:, 0::2] * alpha, x[:, 1::2] * alpha)
+
+    def check(p, e):
+        ref.check_block_scaled(d, scales, 1.0, reference, p, e)
+
+    return Case(epilogue, [d, scales, alpha], check)
+
+
 # Epilogues with a block-scaled output; ``dtype`` is the name of its format.
 QUANTIZED_CASES = {
     f.__name__: f

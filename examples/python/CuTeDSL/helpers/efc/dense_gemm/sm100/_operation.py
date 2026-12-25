@@ -383,7 +383,8 @@ class _DenseGemmEFCJIT(common_efc.EFC.JIT):
     @trace_in_mlir
     def tensors_with_short_rows(self, epi_tile):
         """The names of the tensors of which a subtile holds less than the 16 bytes of a
-        row that a TMA copy takes at least."""
+        row that a TMA copy takes at least, or less than a block with one scale."""
+        scaled = {x.scales_of for x in self.efc.parameter_attributes.values()}
         names = []
 
         def f(tensor, tensor_name, attributes):
@@ -392,6 +393,9 @@ class _DenseGemmEFCJIT(common_efc.EFC.JIT):
             stride = tensor.stride[1]  # an int only if it is known here
             is_contiguous = isinstance(stride, int) and stride == 1
             is_short = columns * tensor.element_type.width < 128
+            if tensor_name in scaled:
+                _, block_size, _ = common_efc.BLOCK_SCALED_OUTPUTS[tensor.element_type]
+                is_short = is_short or columns < block_size
             if attributes.is_staged and is_contiguous and is_short:
                 names.append(tensor_name)
 
@@ -416,8 +420,9 @@ class _DenseGemmEFCJIT(common_efc.EFC.JIT):
         short = self.tensors_with_short_rows(self.operation.epi_tile)
         if short:
             raise ValueError(
-                f"A subtile holds less than 16 bytes, one TMA copy, of the rows of "
-                f"{short}: use a type with more bits or fewer accum_split parts."
+                f"A subtile holds less than 16 bytes, one TMA copy, or less than a "
+                f"block with one scale, of the rows of {short}: use a type with more "
+                f"bits or fewer accum_split parts."
             )
 
         def f(tensor, tensor_name, attributes):
@@ -1325,11 +1330,13 @@ class _DenseGemmEFCKernel(_DenseGemmEFCKernelBase):
             num_subtiles_n = tile_n // cute.size(epi_tile[1])
             steps = [coordinates_of(0, i)[0][1] for i in range(num_subtiles_n)]
             dtype = self.efc.jit.tensor_dtype[attributes.scales_of]
+            output = self.efc.parameter_attributes[attributes.scales_of]
             self.block_partitions[attributes.scales_of] = common_efc.partition_blocks(
                 coordinates_of,
                 tiled_copy_t2r.size,
                 math.gcd(tile_n, *steps),
                 common_efc.BLOCK_SCALED_OUTPUTS[dtype][1],
+                output.accum_split_parts or 1,
             )
 
     @trace_in_mlir
@@ -4463,4 +4470,10 @@ class DenseGemmEFC:
             output_name = self.efc.parameter_attributes[name].scales_of
             if output_name is not None:
                 output = supplemental[output_name]
-                check_block_scales(name, argument, output_name, output, shape_mnl)
+                num_parts = self.efc.parameter_attributes[output_name].accum_split_parts
+                output_shape = (
+                    shape_mnl[0],
+                    shape_mnl[1] // (num_parts or 1),
+                    shape_mnl[2],
+                )
+                check_block_scales(name, argument, output_name, output, output_shape)

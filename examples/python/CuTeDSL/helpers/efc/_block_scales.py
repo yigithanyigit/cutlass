@@ -70,9 +70,12 @@ class BlockPartition:
     lane_bits: tuple  # thread index bits that select a part of a block, in a warp
     warp_bits: tuple  # the same, between warps
     scales_per_store: int  # scales of consecutive blocks that are written as one word
+    num_parts: int = 1  # accumulator columns per column of the output
 
 
-def partition_blocks(coordinates_of, num_threads: int, step_n: int, block_size: int):
+def partition_blocks(
+    coordinates_of, num_threads: int, step_n: int, block_size: int, num_parts: int = 1
+):
     """Find the registers and threads that share a block.
 
     A thread's coordinates are thread 0's plus one offset per bit of its index,
@@ -81,15 +84,28 @@ def partition_blocks(coordinates_of, num_threads: int, step_n: int, block_size: 
     :param coordinates_of: Maps a thread index to the static ``(m, n)`` of each of
         its registers.
     :param step_n: Divides the distance along N between any two subtiles.
+    :param num_parts: The output is an ``accum_split`` part: accumulator column ``n``
+        gives its column ``n // num_parts``.
     :raises ValueError: If the threads do not hold whole blocks.
     """
-    own = coordinates_of(0)
+
+    def output_coordinates_of(thread):
+        coordinates = coordinates_of(thread)
+        return [(m, n // num_parts) for m, n in coordinates if n % num_parts == 0]
+
+    own = output_coordinates_of(0)
+    if len(own) * num_parts != len(coordinates_of(0)):
+        raise ValueError(
+            f"With this MMA tile a thread does not hold whole groups of {num_parts} "
+            f"columns, which block scales of accum_split parts need."
+        )
+    step_n //= num_parts
     blocks = {}
     for register, (m, n) in enumerate(own):
         blocks.setdefault((m, n // block_size), []).append(register)
     offsets = {}
     for bit in (1 << i for i in range((num_threads - 1).bit_length())):
-        m, n = coordinates_of(bit)[0]
+        m, n = output_coordinates_of(bit)[0]
         offsets[bit] = (m - own[0][0], n - own[0][1])
     shared = {
         bit: n for bit, (m, n) in offsets.items() if m == 0 and abs(n) < block_size
@@ -127,6 +143,7 @@ def partition_blocks(coordinates_of, num_threads: int, step_n: int, block_size: 
         tuple(bit for bit in shared if bit < warp_size),
         tuple(bit for bit in shared if bit >= warp_size),
         next(width for width in (SCALE_ATOM_SCALES, 2, 1) if fits(width)),
+        num_parts,
     )
 
 
@@ -158,7 +175,8 @@ def _write_scales(scales, codes, coordinates, partition, thread, shape_mnl):
     word_dtype = {1: cutlass.Uint8, 2: cutlass.Uint16, 4: cutlass.Uint32}[width]
     if thread & (sum(partition.lane_bits) + sum(partition.warp_bits)) == 0:
         for start in cutlass.range_constexpr(0, len(partition.blocks), width):
-            coordinate = coordinates[partition.blocks[start][0]]
+            m, n, batch = coordinates[partition.num_parts * partition.blocks[start][0]]
+            coordinate = (m, n // partition.num_parts, batch)
             if cute.elem_less(coordinate, shape_mnl):
                 word = cutlass.Uint32(codes[start])
                 for i in cutlass.range_constexpr(1, width):
@@ -187,7 +205,7 @@ def store_scales(
     ``value * (norm / scale)``.
 
     :param scales: The scale buffer.
-    :param coordinates: The ``(m, n, l)`` of each register in the output.
+    :param coordinates: The ``(m, n, l)`` of each accumulator register.
     :param thread: This thread's index among those of the epilogue.
     :param num_threads: The number of those threads.
     :param scratch: SMEM that nothing else uses until the next barrier.

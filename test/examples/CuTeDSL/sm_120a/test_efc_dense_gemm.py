@@ -69,6 +69,15 @@ def make_standalone_gemm():
 HALF_TILE = types.SimpleNamespace(OPERATIONS=OPERATIONS, BASE_TILE=TILES[0], TILES=[])
 
 
+@pytest.mark.parametrize("output", ["nvfp4", "mxfp8"])
+def test_efc_block_scales_of_parts(gpu, simple, output, tile):  # in place of the suite's
+    """Catches a gate whose blocks are cut: the subtile here is always 32 columns wide."""
+    a, b = (ref.make_operand(simple, 128, 128, seed=seed) for seed in (1, 2))
+    case = efc_cases.quantized_swiglu(128, 128, output, 1.0, 1.0)
+    with pytest.raises(ValueError, match="less than a block with one scale"):
+        efc_cases.compile_gemm(make_gemm(gpu, simple, case.epilogue, tile), a, b, case)
+
+
 @pytest.mark.parametrize("operands", OPERATIONS)
 def test_efc_half_tile(operands):
     """Catches a race that changes some launches with K inside a tile, and scale factors that

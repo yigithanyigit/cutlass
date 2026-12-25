@@ -225,6 +225,14 @@ def test_efc_block_scaled_outputs(gpu, fmt, name, output, tile):
 
 
 @pytest.mark.parametrize("output", ["nvfp4", "mxfp8"])
+def test_efc_block_scales_of_parts(gpu, fmt, output, tile):
+    """Catches wrong scales or codes of a gate, whose output has half of the columns."""
+    run, swiglu = None, efc_cases.quantized_swiglu
+    for mnk in [(1, 64, 256), (127, 192, 256), (129, 320, 256), (257, 448, 384), (1024, 2048, 512)]:
+        run = run_and_check(gpu, fmt, lambda m, n, *s: swiglu(m, n, output, *s), mnk, tile, run)
+
+
+@pytest.mark.parametrize("output", ["nvfp4", "mxfp8"])
 def test_efc_block_scales_of_nan(gpu, simple, output):
     """Catches a NaN that the maximum of a block hides."""
     m, n, k = 129, 160, 128
@@ -523,7 +531,6 @@ def test_efc_refuses_partial_blocks(gpu, simple, n, major):
             lambda c, D, s: D.store(c.accum(), scales=s, via=Transport.SYNC_GMEM_STORE),
             "stored with TMA",
         ),
-        (lambda c, D, s: D.store(c.accum_split(2)[0], scales=s), "accum_split"),
         (lambda c, D, s: (s.store(c.accum()), D.store(c.accum(), scales=s)), "anything else"),
         (lambda c, D, s: (D.store(c.accum(), scales=s), s.store(c.accum())), "anything else"),
         (
