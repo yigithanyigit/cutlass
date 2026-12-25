@@ -37,7 +37,9 @@ import efc_cases
 import efc_memcheck
 import efc_reference as ref
 import efc_suite
+from blackwell_geforce.kernel.dense_gemm.dense_gemm import Sm120GemmKernel
 from cutlass.cute.runtime import from_dlpack
+from efc_speed import *  # noqa: F403
 from efc_suite import *  # noqa: F403 -- the suite's tests run in this module
 from efc_suite import make_gemm
 from helpers.efc.dense_gemm.sm120 import DenseGemmEFCBlockScaledSm120, DenseGemmEFCSm120
@@ -50,6 +52,19 @@ OPERATIONS = {
 }
 BASE_TILE = ((128, 128), False, (1, 1))
 TILES = [((128, 64), False, (1, 1))]
+SPEED_LIMITS = {
+    "standalone": 1.03,
+    "vectors": 1.07,
+    "silu": 1.08,
+    "rotation": 1.09,
+    "quantized output": 1.13,
+}
+
+
+def make_standalone_gemm():
+    return Sm120GemmKernel(cutlass.Float32, (128, 128, 64))
+
+
 HALF_TILE = types.SimpleNamespace(OPERATIONS=OPERATIONS, BASE_TILE=TILES[0], TILES=[])
 
 

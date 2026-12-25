@@ -31,11 +31,14 @@ and has a block-scaled one of its own."""
 
 import re
 
+import cutlass
 import efc_cases
 import efc_reference as ref
 import torch
+from blackwell.kernel.dense_gemm.dense_gemm_persistent import PersistentDenseGemmKernel
 from cutlass.cutlass_dsl import CuTeDSL
 from efc_groups import *  # noqa: F403
+from efc_speed import *  # noqa: F403
 from efc_suite import *  # noqa: F403 -- the suite's tests run in this module
 from efc_suite import make_gemm
 from helpers.efc.dense_gemm.sm100 import DenseGemmEFC
@@ -57,6 +60,24 @@ TILES = [
     ((256, 192), True, (2, 1)),
     ((256, 256), True, (2, 2)),
 ]
+SPEED_LIMITS = {
+    "standalone": 1.06,
+    "vectors": 1.05,
+    "silu": 1.24,
+    "rotation": 1.14,
+    "normalized rotation": 1.15,
+    "quantized output": 0.89,
+}
+
+
+def make_standalone_gemm():
+    return PersistentDenseGemmKernel(
+        acc_dtype=cutlass.Float32,
+        use_2cta_instrs=False,
+        mma_tiler_mn=(128, 128),
+        cluster_shape_mn=(1, 1),
+        use_tma_store=True,
+    )
 
 
 def test_efc_nvfp4_takes_three_instructions_per_k_tile(gpu, tmp_path, monkeypatch):

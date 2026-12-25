@@ -118,6 +118,7 @@ def pytest_configure(config):
     config.ci_default_arch[__file__] = {
         "hopper": "90a",
     }
+    config.addinivalue_line("markers", "bench: a performance test; run with -m bench.")
 
 
 def pytest_addoption(parser):

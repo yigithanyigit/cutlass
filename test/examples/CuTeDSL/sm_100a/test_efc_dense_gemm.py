@@ -34,8 +34,10 @@ import torch
 import cutlass
 import efc_cases
 import efc_reference as ref
+from blackwell.kernel.dense_gemm.dense_gemm_persistent import PersistentDenseGemmKernel
 from cutlass.cutlass_dsl import CuTeDSL
 from efc_groups import *  # noqa: F403
+from efc_speed import *  # noqa: F403
 from efc_suite import *  # noqa: F403 -- the suite's tests run in this module
 from efc_suite import (
     make_case,
@@ -61,6 +63,24 @@ TILES = [
     ((256, 192), True, (2, 1)),
     ((256, 256), True, (2, 2)),
 ]
+SPEED_LIMITS = {
+    "standalone": 1.05,
+    "vectors": 1.06,
+    "silu": 1.23,
+    "rotation": 1.15,
+    "normalized rotation": 1.12,
+    "quantized output": 0.91,
+}
+
+
+def make_standalone_gemm():
+    return PersistentDenseGemmKernel(
+        acc_dtype=cutlass.Float32,
+        use_2cta_instrs=False,
+        mma_tiler_mn=(128, 128),
+        cluster_shape_mn=(1, 1),
+        use_tma_store=True,
+    )
 
 
 @pytest.mark.parametrize("half", [((64, 128), False, (1, 1)), ((128, 128), True, (2, 1))])

@@ -30,7 +30,7 @@
 
 A GPU's test module imports everything from here and defines ``OPERATIONS`` (input format:
 EFC operation, simplest format first), ``BASE_TILE`` and ``TILES`` as (MMA tile M and N,
-two-CTA MMA, cluster).
+two-CTA MMA, cluster), and ``SPEED_LIMITS`` for ``efc_speed``.
 """
 
 import dataclasses
@@ -76,6 +76,7 @@ def pytest_generate_tests(metafunc):
         "simple": list(gpu.OPERATIONS)[:1],
         "tile": [gpu.BASE_TILE, *gpu.TILES],
         "other_tile": gpu.TILES,
+        "speed_case": list(gpu.SPEED_LIMITS),
     }
     for name, choices in values.items():
         if name in metafunc.fixturenames:
