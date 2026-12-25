@@ -37,6 +37,7 @@ import efc_reference as ref
 from blackwell.kernel.dense_gemm.dense_gemm_persistent import PersistentDenseGemmKernel
 from cutlass.cutlass_dsl import CuTeDSL
 from efc_groups import *  # noqa: F403
+from efc_ptx import *  # noqa: F403
 from efc_speed import *  # noqa: F403
 from efc_suite import *  # noqa: F403 -- the suite's tests run in this module
 from efc_suite import (

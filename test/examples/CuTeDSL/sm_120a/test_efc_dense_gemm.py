@@ -39,6 +39,7 @@ import efc_reference as ref
 import efc_suite
 from blackwell_geforce.kernel.dense_gemm.dense_gemm import Sm120GemmKernel
 from cutlass.cute.runtime import from_dlpack
+from efc_ptx import *  # noqa: F403
 from efc_speed import *  # noqa: F403
 from efc_suite import *  # noqa: F403 -- the suite's tests run in this module
 from efc_suite import make_gemm
