@@ -2162,7 +2162,7 @@ section 5.
 
 | Data | Writer -> reader | Read after | Reused or released after |
 |------|------------------|------------|--------------------------|
-| A/B stage (and SFA/SFB) in SMEM | TMA -> the group whose turn it is | `ab_pipeline.consumer_wait`, which counts the bytes | `fence_acq_rel_cta()` in every lane, `sync_warp()`, then `consumer_release`: one lane arrives for its warp.  Without the fence another lane's `ldmatrix` can still read the stage while TMA fills it again |
+| A/B stage (and SFA/SFB) in SMEM | TMA -> the group whose turn it is | `ab_pipeline.consumer_wait`, which counts the bytes | `fence_view_async_shared()` in every lane, `sync_warp()`, then `consumer_release`: one lane arrives for its warp.  Without the fence another lane's `ldmatrix` can still read the stage while TMA fills it again |
 | Scale slots past K in SMEM | first warp of the group zeroes -> the group | the group's barrier | with their A/B stage |
 | Accumulator | registers of one thread | - | - |
 | Staged read in SMEM | load warp -> the group whose turn it is | as in section 5 | as in section 5 |
