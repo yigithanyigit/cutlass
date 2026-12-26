@@ -619,7 +619,10 @@ class _PingpongMixin:
                 for k_tile in cutlass.range(0, k_tile_cnt - 1, 1, unroll=1):
                     for k_block in cutlass.range_constexpr(num_k_blocks):
                         if k_block == num_k_blocks - 1:
-                            # One lane releases the stage for its warp.
+                            # One lane releases the stage for its warp.  A sync alone
+                            # does not wait for ``ldmatrix``: the stage could be filled
+                            # again while another lane still reads it.
+                            cute.arch.fence_acq_rel_cta()
                             cute.arch.sync_warp()
                             ab_pipeline.consumer_release(ab_state)
                             ab_state.advance()
@@ -640,6 +643,7 @@ class _PingpongMixin:
                         self._multiply(tiled_mma, accumulators, registers, k_block)
                 for k_block in cutlass.range_constexpr(num_k_blocks):
                     if k_block == num_k_blocks - 1:
+                        cute.arch.fence_acq_rel_cta()
                         cute.arch.sync_warp()
                         ab_pipeline.consumer_release(ab_state)
                         ab_state.advance()
