@@ -29,8 +29,8 @@
 """The speed of fused epilogues, relative to a plain GEMM of the same run.
 
 A time in microseconds changes with the power limit and the clock of the GPU; the ratio of two
-kernels that take turns does not.  Each GPU's module lists its cases and their largest ratio in
-``SPEED_LIMITS``: the worst one measured over two jobs, plus 5 percent.  Run alone on the GPU::
+kernels that take turns does not.  ``SPEED_LIMITS`` of a GPU's module are the worst ratios
+measured over two jobs, plus 5 percent.  Run alone on the GPU::
 
     pytest -m bench -s test/examples/CuTeDSL/sm_100a/test_efc_dense_gemm.py
 """
@@ -45,51 +45,21 @@ from torch.profiler import ProfilerActivity, profile
 
 import cutlass
 import cutlass.cute as cute
-import efc_cases
+import efc_cases as cases
 import efc_reference as ref
-from efc_suite import make_gemm
 
-M, N, K = 4096, 6144, 2048
+SHAPE, K = (1, 4096, 6144), 2048
 ROUNDS = 25
 
 
-def _matrix(columns=N, dtype=torch.bfloat16):
-    return torch.zeros(M, columns, dtype=dtype, device="cuda")
-
-
-def _ones(length):
-    return torch.ones(length, device="cuda")
-
-
-def _plain(efc_config, D, alpha):
-    D.store(efc_config.accum() * alpha)
-
-
-def _vectors():
-    def epilogue(efc_config, D, alpha, row_scale, col_scale, bias):
-        x = efc_config.accum() * alpha * row_scale.remap_modes[0, :, :].load()
-        D.store(x * col_scale.remap_modes[:, 0, :].load() + bias.remap_modes[:, 0, :].load())
-
-    return epilogue, [_matrix(), 1.0, _ones(M), _ones(N), _ones(N)]
-
-
-def _silu():
+def _plain(shape, dtype=torch.bfloat16, activation="identity"):
     def epilogue(efc_config, D, alpha):
-        D.store(efc_config.silu(efc_config.accum() * alpha))
+        D.store(getattr(efc_config, activation)(efc_config.accum() * alpha))
 
-    return epilogue, [_matrix(), 1.0]
-
-
-def _rotation():
-    def epilogue(efc_config, D, alpha, table):
-        a, b = efc_config.accum_split(2, efc_config.accum() * alpha)
-        cos, sin = efc_config.accum_split(2, table.load(repeat=True))
-        D.store(efc_config.accum_join(a * cos - b * sin, a * sin + b * cos))
-
-    return epilogue, [_matrix(), 1.0, _matrix(128, torch.float16)]
+    return epilogue, [cases.output(shape, dtype), 1.0]
 
 
-def _normalized_rotation():
+def _normalized_rotation(shape):
     def epilogue(efc_config, D, alpha, table):
         x = efc_config.accum() * alpha
 
@@ -101,43 +71,29 @@ def _normalized_rotation():
 
         D.store(efc_config.piecewise((4096,), rotated, lambda: x))
 
-    return epilogue, [_matrix(), 1.0, _matrix(128, torch.float16)]
+    table = cases.normal((*shape[:2], 128), 1, torch.float16)
+    return epilogue, [cases.output(shape, torch.bfloat16), 1.0, table]
 
 
-def _quantized_output():
-    def epilogue(efc_config, D, scales, alpha):
-        D.store(efc_config.accum() * alpha, scales=scales)
-
-    return epilogue, [*efc_cases.block_scaled_output(M, N, "nvfp4"), 1.0]
-
-
-CASES = {
-    "vectors": ("fp8", _vectors),
-    "silu": ("fp8", _silu),
-    "rotation": ("nvfp4", _rotation),
+SPEED_CASES = {
+    "vectors": ("fp8", lambda s: cases.vectors(s, torch.bfloat16, 1.0, 1.0)),
+    "silu": ("fp8", lambda s: _plain(s, activation="silu")),
+    "rotation": (
+        "nvfp4",
+        lambda s: cases.rotation(s, torch.bfloat16, 1.0, 1.0, table_type=torch.float16),
+    ),
     "normalized rotation": ("nvfp4", _normalized_rotation),
-    "quantized output": ("nvfp4", _quantized_output),
+    "quantized output": ("nvfp4", lambda s: cases.quantized(s, "nvfp4", 1.0, 1.0)),
 }
 
 
-def _compile_efc(gpu, fmt, a, b, epilogue, arguments):
-    case = efc_cases.Case(epilogue, arguments, None)
-    run = efc_cases.compile_gemm(make_gemm(gpu, fmt, epilogue), a, b, case)
-    return lambda: run(a, b, case)
-
-
-def _compile_standalone(gpu, a, b):
+def _standalone(gpu, a, b):
     """The GEMM example of this GPU that does not use EFC."""
-    arguments = [efc_cases.matrix(x) for x in (a.data, b.data, _matrix())]
+    arguments = [cases.to_cute(x) for x in (a.data, b.data, cases.output(SHAPE, torch.bfloat16))]
     stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
     clusters = cutlass.utils.HardwareInfo().get_max_active_clusters(1)
     kernel = cute.compile(gpu.make_standalone_gemm(), *arguments, clusters, stream)
-
-    def run():
-        kernel(*arguments, stream)
-        torch.cuda.synchronize()
-
-    return run
+    return lambda: (kernel(*arguments, stream), torch.cuda.synchronize())
 
 
 def _median_times(first, second):
@@ -162,19 +118,21 @@ def test_efc_speed(gpu, speed_case, request, capsys):
     """Catches an epilogue, or with "standalone" the whole GEMM, that got slower."""
     if "bench" not in request.config.option.markexpr or hasattr(request.config, "workerinput"):
         pytest.skip("needs the GPU for itself; run with: pytest -m bench")
-    fmt, make = CASES.get(speed_case, ("bf16", None))
-    a, b = (ref.make_operand(fmt, rows, K, seed=rows) for rows in (M, N))
-    a, b = (dataclasses.replace(x, data=x.data.cuda(), value=None) for x in (a, b))
-    plain = _compile_efc(gpu, fmt, a, b, _plain, [_matrix(), 1.0])
-    if make:
-        base, tested = plain, _compile_efc(gpu, fmt, a, b, *make())
-    else:
-        base, tested = _compile_standalone(gpu, a, b), plain
+    fmt, make = SPEED_CASES.get(speed_case, ("bf16", None))
+    a, b = (ref.make_operand(fmt, rows, K, seed=rows) for rows in SHAPE[1:])
+    a, b = (dataclasses.replace(x, value=None) for x in (a, b))
+
+    def efc(case):
+        kernel = cases.Kernel(gpu, fmt)
+        return lambda: kernel.launch(a, b, case)
+
+    plain = efc(_plain(SHAPE))
+    base, tested = (plain, efc(make(SHAPE))) if make else (_standalone(gpu, a, b), plain)
     base_us, tested_us = _median_times(base, tested)
     ratio, limit = tested_us / base_us, gpu.SPEED_LIMITS[speed_case]
     with capsys.disabled():
         print(
             f"\n[BENCH] {fmt} {speed_case:<20} {tested_us:7.1f} us, base {base_us:7.1f} us, "
-            f"ratio {ratio:.3f}, limit {limit:.2f}, {2e-6 * M * N * K / tested_us:7.1f} TFLOPS"
+            f"ratio {ratio:.3f}, limit {limit:.2f}, {2e-6 * SHAPE[1] * SHAPE[2] * K / tested_us:7.1f} TFLOPS"
         )
     assert ratio <= limit

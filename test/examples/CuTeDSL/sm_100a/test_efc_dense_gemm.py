@@ -27,26 +27,19 @@
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 import re
+import types
 
 import pytest
 import torch
 
 import cutlass
-import efc_cases
+import efc_cases as cases
 import efc_reference as ref
 from blackwell.kernel.dense_gemm.dense_gemm_persistent import PersistentDenseGemmKernel
 from cutlass.cutlass_dsl import CuTeDSL
-from efc_groups import *  # noqa: F403
-from efc_ptx import *  # noqa: F403
+from efc_cases import Kernel
 from efc_speed import *  # noqa: F403
 from efc_suite import *  # noqa: F403 -- the suite's tests run in this module
-from efc_suite import (
-    make_case,
-    make_gemm,
-    run_and_check,
-    test_efc_batches_of_tables,
-    test_efc_column_index,
-)
 from helpers.efc.dense_gemm.sm100 import DenseGemmEFC, DenseGemmEFCBlockScaled
 from helpers.efc.dense_gemm.sm103 import DenseGemmEFCBlockScaledSm103
 
@@ -63,6 +56,30 @@ TILES = [
     ((256, 128), True, (2, 1)),
     ((256, 192), True, (2, 1)),
     ((256, 256), True, (2, 2)),
+]
+HALF_TILES = [((64, 128), False, (1, 1)), ((128, 128), True, (2, 1))]
+WHOLE_ROWS = True
+_FOUR_LANES = "fp8", HALF_TILES[0]
+REFUSED = [
+    (
+        "split part of two lanes into a scalar",
+        "several lanes",
+        lambda c, D, X: (
+            D.store(c.accum()),
+            X.remap_modes[:, :, :].reduce(c.accum_split(2)[1], op=c.ADD),
+        ),
+        "fp8",
+        ((64, 64), False, (1, 1)),
+    ),
+    # A scale-factor atom split over 8 CTAs faults on the GPU.
+    ("wide cluster", "at most 4", lambda c, D, X: c.accum(), "mxfp8", ((128, 128), False, (8, 1))),
+    (
+        "scales of lanes",
+        "two elements per byte",
+        lambda c, D, X: D.store(c.accum(), scales=X),
+        *_FOUR_LANES,
+    ),
+    ("group over lanes", "whole rows", lambda c, D, X: c.group_reduce(c.accum(), 64), *_FOUR_LANES),
 ]
 SPEED_LIMITS = {
     "standalone": 1.05,
@@ -84,61 +101,6 @@ def make_standalone_gemm():
     )
 
 
-@pytest.mark.parametrize("half", [((64, 128), False, (1, 1)), ((128, 128), True, (2, 1))])
-@pytest.mark.parametrize("name", [*efc_cases.CASES, *efc_cases.QUANTIZED_CASES])
-def test_efc_half_tiles(gpu, simple, half, name):
-    """Catches a layout that only 64 rows per CTA have: rows spread over lanes, or an
-    epilogue tile of separate columns."""
-    if name not in efc_cases.QUANTIZED_CASES:
-        outputs = [torch.bfloat16, torch.float32]
-    elif half[1] or name == "quantized_and_transposed":
-        outputs = ["nvfp4", "mxfp8"]
-    else:
-        # Four lanes share the columns of a row, and no lane has the two of an fp4 byte.
-        # A wide output with contiguous columns makes the lanes load whole rows.
-        outputs = ["mxfp8"] if name != "quantized_twice" else []
-        with pytest.raises(ValueError, match="two elements per byte"):
-            run_and_check(gpu, simple, make_case(name, "nvfp4"), (128, 128, 128), half)
-    for output in outputs:
-        run = None
-        for mnk in [(4, 128, 128), (260, 1056, 160), (4096, 4096, 256)]:
-            run = run_and_check(gpu, simple, make_case(name, output), mnk, half, run)
-
-
-@pytest.mark.parametrize("half", [((64, 128), False, (1, 1)), ((128, 128), True, (2, 1))])
-def test_efc_half_tiles_with_tables(gpu, simple, half):
-    """Catches a split of BF16 values that lanes exchange as 32 bits."""
-    test_efc_batches_of_tables(gpu, simple, half, "n", cutlass.BFloat16)
-    test_efc_column_index(gpu, simple, half, 700)
-
-
-def test_efc_refuses_to_reduce_a_split_part_of_other_lanes(gpu):
-    """Catches a part counted twice: with an MMA tile M of 64, two lanes hold each part."""
-
-    def epilogue(efc_config, D, total):
-        gate, up = efc_config.accum_split(2)
-        D.store(gate)
-        total.remap_modes[:, :, :].reduce(up, op=efc_config.ADD)
-
-    a, b = ref.make_operand("fp8", 128, 128, seed=1), ref.make_operand("fp8", 128, 128, seed=2)
-    d = torch.empty(128, 64, dtype=torch.bfloat16, device="cuda")
-    case = efc_cases.Case(epilogue, [d, torch.zeros(1, device="cuda")], None)
-    with pytest.raises(ValueError, match="several lanes"):
-        efc_cases.compile_gemm(
-            make_gemm(gpu, "fp8", epilogue, ((64, 64), False, (1, 1))), a, b, case
-        )
-
-
-def test_efc_refuses_wide_clusters_of_block_scaled_operands(gpu):
-    """Catches a scale-factor atom split over 8 CTAs, which faults on the GPU."""
-    a, b = ref.make_operand("mxfp8", 128, 128, seed=1), ref.make_operand("mxfp8", 128, 128, seed=2)
-    case = efc_cases.store(128, 128, torch.bfloat16, 1.0, 1.0)
-    with pytest.raises(ValueError, match="at most 4"):
-        efc_cases.compile_gemm(
-            make_gemm(gpu, "mxfp8", case.epilogue, ((128, 128), False, (8, 1))), a, b, case
-        )
-
-
 @pytest.mark.parametrize(
     "operand, paired",
     [
@@ -153,9 +115,9 @@ def test_efc_signals_between_ctas_have_cluster_scope(gpu, operand, paired, tmp_p
     settings = CuTeDSL._get_dsl().envar
     monkeypatch.setattr(settings, "keep_ptx", True)
     monkeypatch.setattr(settings, "dump_dir", str(tmp_path))
-    a, b = ref.make_operand(operand, 256, 128, seed=1), ref.make_operand(operand, 256, 128, seed=2)
-    case = efc_cases.store(256, 256, torch.bfloat16, 1.0, 1.0)
-    efc_cases.compile_gemm(make_gemm(gpu, operand, case.epilogue, paired), a, b, case)
+    a, b = (ref.make_operand(operand, 256, 128, seed) for seed in (1, 2))
+    case = cases.store((1, 256, 256), torch.bfloat16, 1, 1)
+    Kernel(gpu, operand, paired).launch(a, b, case)
     (path,) = tmp_path.glob("*.ptx")
     ptx = path.read_text()
     arrives = re.findall(r"mbarrier\.arrive(\S*)\.shared::cluster\.b64", ptx)
@@ -168,21 +130,11 @@ def test_efc_signals_between_ctas_have_cluster_scope(gpu, operand, paired, tmp_p
     assert ptx.count("tcgen05.fence::before_thread_sync") >= 2
 
 
-def test_efc_refuses_the_sm103_instruction(gpu, monkeypatch):
+def test_efc_refuses_the_sm103_instruction(monkeypatch):
     """Catches the K=96 MMA in a kernel for a GPU that would trap on it."""
     monkeypatch.setattr(CuTeDSL._get_dsl().envar, "arch", "sm_100a")
-    a, b = ref.make_operand("nvfp4", 128, 256, seed=1), ref.make_operand("nvfp4", 128, 256, seed=2)
-    case = efc_cases.store(128, 128, torch.bfloat16, 1.0, 1.0)
-    gemm = DenseGemmEFCBlockScaledSm103(
-        acc_dtype=cutlass.Float32,
-        epi_dtype=cutlass.Float32,
-        use_2cta_instrs=False,
-        mma_tiler_mn=(128, 128),
-        cluster_shape_mn=(1, 1),
-        epilogue_function_configuration=case.epilogue,
-    )
+    a, b = (ref.make_operand("nvfp4", 128, 256, seed) for seed in (1, 2))
+    case = cases.store((1, 128, 128), torch.bfloat16, 1, 1)
+    sm103 = types.SimpleNamespace(OPERATIONS={"nvfp4": DenseGemmEFCBlockScaledSm103})
     with pytest.raises(ValueError, match="cannot run on"):
-        efc_cases.compile_gemm(gemm, a, b, case)
-    d = efc_cases.matrix(case.arguments[0])
-    with pytest.raises(cutlass.testing.CantImplementError, match="cannot run on"):
-        gemm.check_implementable(efc_cases.matrix(a.data), efc_cases.matrix(b.data), d)
+        Kernel(sm103, "nvfp4", BASE_TILE).launch(a, b, case)

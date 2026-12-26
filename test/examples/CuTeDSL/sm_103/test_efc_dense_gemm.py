@@ -32,16 +32,14 @@ and has a block-scaled one of its own."""
 import re
 
 import cutlass
-import efc_cases
+import efc_cases as cases
 import efc_reference as ref
 import torch
 from blackwell.kernel.dense_gemm.dense_gemm_persistent import PersistentDenseGemmKernel
 from cutlass.cutlass_dsl import CuTeDSL
-from efc_groups import *  # noqa: F403
-from efc_ptx import *  # noqa: F403
+from efc_cases import Kernel
 from efc_speed import *  # noqa: F403
 from efc_suite import *  # noqa: F403 -- the suite's tests run in this module
-from efc_suite import make_gemm
 from helpers.efc.dense_gemm.sm100 import DenseGemmEFC
 from helpers.efc.dense_gemm.sm103 import DenseGemmEFCBlockScaledSm103
 
@@ -61,6 +59,7 @@ TILES = [
     ((256, 192), True, (2, 1)),
     ((256, 256), True, (2, 2)),
 ]
+HALF_TILES, WHOLE_ROWS, REFUSED = [], True, []
 SPEED_LIMITS = {
     "standalone": 1.06,
     "vectors": 1.05,
@@ -86,8 +85,7 @@ def test_efc_nvfp4_takes_three_instructions_per_k_tile(gpu, tmp_path, monkeypatc
     settings = CuTeDSL._get_dsl().envar
     monkeypatch.setattr(settings, "keep_ptx", True)
     monkeypatch.setattr(settings, "dump_dir", str(tmp_path))
-    a, b = ref.make_operand("nvfp4", 128, 256, seed=1), ref.make_operand("nvfp4", 128, 256, seed=2)
-    case = efc_cases.store(128, 128, torch.bfloat16, 1.0, 1.0)
-    efc_cases.compile_gemm(make_gemm(gpu, "nvfp4", case.epilogue), a, b, case)
+    a, b = (ref.make_operand("nvfp4", 128, 256, seed) for seed in (1, 2))
+    Kernel(gpu, "nvfp4").launch(a, b, cases.store((1, 128, 128), torch.bfloat16, 1, 1))
     (path,) = tmp_path.glob("*.ptx")
     assert len(re.findall(r"\btcgen05\.mma\.", path.read_text())) == 3
