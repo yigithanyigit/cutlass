@@ -55,14 +55,15 @@ from helpers.static_persistent_tile_scheduler import (
     StaticPersistentTileScheduler,
 )
 
-from . import _helpers, _paired
+from . import _helpers
 from .._operation import (
     CompiledGemm,
     _DenseGemmEFCKernelBase,
-    check_block_scales,
-    check_shapes,
     check_strides,
+    check_tensors,
 )
+from ..._block_scales import BLOCK_SCALED_OUTPUTS, partition_blocks
+from ..._group import GroupReducer, check_group
 
 """
 Common base infrastructure for high-performance persistent batched dense GEMM with custom epilogue fusion
@@ -338,8 +339,7 @@ class _S2TCopyBundle(typing.NamedTuple):
 
 
 def _max_padding_in_bytes(stage_bytes, alignment):
-    """The most that a buffer, of any number of stages, leaves unused before the
-    next aligned one."""
+    """The most that a buffer of any number of stages leaves unused behind it."""
     return alignment - math.gcd(stage_bytes, alignment)
 
 
@@ -375,15 +375,14 @@ class _DenseGemmEFCJIT(common_efc.EFC.JIT):
         return any(
             attributes.is_read
             and attributes.is_staged
-            and not attributes.degenerate_to_scalar
             and bool({None, piece} & attributes.pieces)
             for attributes in self.efc.parameter_attributes.values()
         )
 
     @trace_in_mlir
     def tensors_with_short_rows(self, epi_tile):
-        """The names of the tensors of which a subtile holds less than the 16 bytes of a
-        row that a TMA copy takes at least, or less than a block with one scale."""
+        """The names of the tensors of whose rows a subtile holds less than the 16 bytes
+        of a TMA copy, or less than a block with one scale."""
         scaled = {x.scales_of for x in self.efc.parameter_attributes.values()}
         names = []
 
@@ -394,8 +393,7 @@ class _DenseGemmEFCJIT(common_efc.EFC.JIT):
             is_contiguous = isinstance(stride, int) and stride == 1
             is_short = columns * tensor.element_type.width < 128
             if tensor_name in scaled:
-                _, block_size, _ = common_efc.BLOCK_SCALED_OUTPUTS[tensor.element_type]
-                is_short = is_short or columns < block_size
+                is_short |= columns < BLOCK_SCALED_OUTPUTS[tensor.element_type][1]
             if attributes.is_staged and is_contiguous and is_short:
                 names.append(tensor_name)
 
@@ -475,17 +473,13 @@ class _DenseGemmEFCJIT(common_efc.EFC.JIT):
         self.efc.foreach_remapped_tensor(f_tile)
 
     def tile_buffer(self, attributes):
-        """Element type and layout of the SMEM buffer behind ``has_tile_buffer``.
-
-        A scalar reduction has one slot per epilogue warp for the cross-warp
-        fold.  A kept-axis reduction and a vector loaded once per tile have one
-        per coordinate of their axis that a tile touches.  The remapped name is
-        not a JIT parameter, its source tensor is.
-        """
+        """Element type and layout of the SMEM buffer behind ``has_tile_buffer``: one
+        slot per epilogue warp for the cross-warp fold of a scalar reduction, else one
+        per coordinate of the kept axis of an MMA tile."""
         if attributes.degenerate_to_scalar:
             extent = len(self.operation.epilogue_warp_id)
         else:
-            extent = self.operation.tile_buffer_extent(attributes)
+            extent = self.operation.mma_tiler[attributes.kept_tile_axis]
         element_type = self.parameter[attributes.mapped_source].element_type
         return element_type, cutlass.cute.make_layout(extent)
 
@@ -798,11 +792,7 @@ class _DenseGemmEFCKernel(_DenseGemmEFCKernelBase):
         """Allocate the shared memory for all the supplemental tensors."""
         self.smem_read = {}
         self.smem_written = {}
-        # One buffer per reduce destination and per vector loaded once per
-        # tile.  A scalar reduction has one slot per epilogue warp, filled
-        # by lane 0 of each warp during ``Tensor.reduce`` and read by warp 0
-        # lane 0 to do the final CTA-level fold before the global atomic.
-        self.smem_tile = {}
+        self.smem_tile = {}  # see ``_DenseGemmEFCJIT.tile_buffer``
 
         def f(tensor_name, attributes):
             if attributes.is_direct:
@@ -992,8 +982,7 @@ class _DenseGemmEFCKernel(_DenseGemmEFCKernelBase):
                 # So construct a minimal mock-up with the required
                 # information.
                 faux_gemm = types.SimpleNamespace()
-                # The copy suits the axis order and the width of the elements it moves,
-                # so both are this tensor's own, not the widest output's.
+                # Both are this tensor's own, not the widest output's.
                 faux_gemm.c_layout = self.efc.jit.written_layout[tensor_name]
                 faux_gemm.c_dtype = element_type
                 faux_gemm.acc_dtype = self.operation.acc_dtype
@@ -1108,12 +1097,9 @@ class _DenseGemmEFCKernel(_DenseGemmEFCKernelBase):
         self.tTR_cC_direct_partitioned = None
         has_coordinates = self.efc.needs_coordinates or self.efc.group_size is not None
         has_coordinates |= any(
-            attributes.is_tensor
-            and (
-                attributes.is_direct
-                or attributes.reduce_op is not None
-                or attributes.scales_of is not None
-            )
+            attributes.is_direct
+            or attributes.reduce_op is not None
+            or attributes.scales_of is not None
             for attributes in self.efc.parameter_attributes.values()
         )
         if has_coordinates:
@@ -1136,9 +1122,7 @@ class _DenseGemmEFCKernel(_DenseGemmEFCKernelBase):
         # ``epilogue_gmem_copy_and_partition_non_tma``.
         self.tTR_gReduce_partitioned = {}
         # SMEM-fold companions (kept-axis reduce): the per-thread SMEM
-        # mirror fragment -- used by the SMEM-staged emit (fold in SMEM,
-        # then one global atomic per kept coordinate during the cooperative
-        # flush).
+        # mirror fragment, used by the SMEM-staged emit.
         self.tTR_sReduce_partitioned = {}
         # Per-target selector (computed here, before the subtile loop, so
         # the init/flush hooks and the per-subtile fold dispatch all agree):
@@ -1199,7 +1183,7 @@ class _DenseGemmEFCKernel(_DenseGemmEFCKernelBase):
             distinct = common_efc._tensor._count_distinct_offsets(smem_frag0)
             self.reduce_use_smem[tensor_name] = (
                 distinct * num_epi_threads
-                > self.operation.tile_buffer_extent(attributes)
+                > self.operation.mma_tiler[attributes.kept_tile_axis]
             )
             log(
                 f"Kernel.copy_and_partition_supplemental_rmem_tensors reduce SMEM: "
@@ -1275,27 +1259,28 @@ class _DenseGemmEFCKernel(_DenseGemmEFCKernelBase):
                 epi_tile,
             )
 
+        limits, group = self.efc.pieces.limits, self.efc.group_size
         columns = self.operation.mma_tiler[1]
-        if any(limit % columns != 0 for limit in self.efc.pieces.limits):
+        if any(limit % columns != 0 for limit in limits):
             raise ValueError(
                 f"piecewise() needs multiples of the MMA tile's {columns} columns, got "
-                f"{self.efc.pieces.limits}: use where() with column_index() for others."
+                f"{limits}: use where() with column_index() for others."
             )
         # The subtiles that hold one group of ``group_reduce``.
         self.group_subtiles = 1
-        if cutlass.const_expr(self.efc.group_size is not None):
-            self.group_subtiles = common_efc.check_group(
-                self.efc.group_size,
-                self.operation.mma_tiler[1],
+        if cutlass.const_expr(group is not None):
+            self.group_subtiles = check_group(
+                group,
+                columns,
                 cute.size(epi_tile[1]),
                 self.operation.cta_tile_shape_mnk[0] // cute.size(epi_tile[0]),
                 self.retile_t2r_fragment(tTR_cAcc),
             )
             if self.group_subtiles > 1 and self.efc.is_group_value_late:
                 raise ValueError(
-                    f"group_reduce() over {self.efc.group_size} columns, more than a "
-                    f"subtile, cannot use another statistic, or a tensor that is "
-                    f"loaded per subtile through shared memory."
+                    f"group_reduce() over {group} columns, more than a subtile, cannot "
+                    f"use another statistic, or a tensor that is loaded per subtile "
+                    f"through shared memory."
                 )
 
     def partition_block_scales(self, tiled_copy_t2r, epi_tile):
@@ -1325,18 +1310,17 @@ class _DenseGemmEFCKernel(_DenseGemmEFCKernelBase):
 
         self.block_partitions = {}
         for attributes in self.efc.parameter_attributes.values():
-            if attributes.scales_of is None:
+            name = attributes.scales_of
+            if name is None:
                 continue
             num_subtiles_n = tile_n // cute.size(epi_tile[1])
             steps = [coordinates_of(0, i)[0][1] for i in range(num_subtiles_n)]
-            dtype = self.efc.jit.tensor_dtype[attributes.scales_of]
-            output = self.efc.parameter_attributes[attributes.scales_of]
-            self.block_partitions[attributes.scales_of] = common_efc.partition_blocks(
+            self.block_partitions[name] = partition_blocks(
                 coordinates_of,
                 tiled_copy_t2r.size,
                 math.gcd(tile_n, *steps),
-                common_efc.BLOCK_SCALED_OUTPUTS[dtype][1],
-                output.accum_split_parts or 1,
+                BLOCK_SCALED_OUTPUTS[self.efc.jit.tensor_dtype[name]][1],
+                self.efc.parameter_attributes[name].accum_split_parts or 1,
             )
 
     @trace_in_mlir
@@ -1445,8 +1429,8 @@ class _DenseGemmEFCKernel(_DenseGemmEFCKernelBase):
         self.foreach_read_tensor(f)
 
     def repeated_subtile(self, tensor_name, subtile_idx):
-        """The columns of a repeating matrix that one subtile loads: its view, moved by
-        whole periods, cut as every other tensor."""
+        """The columns of a repeating matrix that one subtile loads: its view, cut as
+        every other tensor, after a move by whole periods to the subtile's column."""
         tidx, epi_tile = self.load_partition
         tile_n = self.load_tile_coord_mnl[1]
         rows, columns = (cute.size(layout) for layout in epi_tile)
@@ -1454,9 +1438,9 @@ class _DenseGemmEFCKernel(_DenseGemmEFCKernelBase):
         first_column = (
             tile_n * self.operation.mma_tiler[1] + subtile_idx // subtiles_m * columns
         )
-        table = common_efc.rebase(
-            self.parameter[f"{tensor_name}_tma_tensor_read"], first_column
-        )
+        table = self.parameter[f"{tensor_name}_tma_tensor_read"]
+        start = first_column - first_column % table.shape[1]
+        table = cute.domain_offset((0, -start, 0), table)
         _, _, partitioned = self.operation.epilogue_gmem_copy_and_partition(
             tidx,
             self.parameter[f"{tensor_name}_tma_atom_read"],
@@ -1469,8 +1453,8 @@ class _DenseGemmEFCKernel(_DenseGemmEFCKernelBase):
 
     @cute.jit
     def copy_async(self, tensor_name: cutlass.Constexpr, subtile_idx, src, dst):
-        """Copy the elements inside the tensor with cp.async, which has no bounds check in
-        hardware, unlike TMA.  A copied vector that ends outside goes element by element."""
+        """Copy the elements inside the tensor with cp.async, which has no bounds check
+        in hardware.  A vector that ends outside goes element by element."""
         coordinates = self.bGS_cC_partitioned[tensor_name][
             (None, None, None, *self.load_tile_coord_mnl)
         ]
@@ -1751,7 +1735,6 @@ class DenseGemmEFC:
         # ``_create_tiled_mma`` / ``_create_tiled_mma_sfb``; every SF code
         # path below is const_expr-pruned when the flag is off.
         self.has_scale_factors = False
-        self.repeat_columns = 1
         self.sf_dtype: type[cutlass.Numeric] | None = None
         self.sf_vec_size: int | None = None
         # Set specialized warp ids:
@@ -1862,8 +1845,10 @@ class DenseGemmEFC:
 
         # Compute epilogue (EPI_TILE_M, EPI_TILE_N) subtile of cta_tile_shape_mnk
         # according to some heuristics.
-        def epi_tile_for(d_dtype):
-            return sm100_utils.compute_epilogue_tile_shape(
+        # The rows of an ``accum_split`` output are shorter than its type tells; the
+        # narrowest type gives the widest subtile.
+        for d_dtype in (self.d_dtype, cutlass.Float4E2M1FN):
+            self.epi_tile = sm100_utils.compute_epilogue_tile_shape(
                 self.cta_tile_shape_mnk,
                 self.use_2cta_instrs,
                 layout_d=self.d_layout,
@@ -1871,12 +1856,8 @@ class DenseGemmEFC:
                 layout_c=self.c_layout,
                 elem_ty_c=self.c_dtype,
             )
-
-        self.epi_tile = epi_tile_for(self.d_dtype)
-        if self.efc.jit.tensors_with_short_rows(self.epi_tile):
-            # The rows of an ``accum_split`` output are shorter than its type tells.
-            # The narrowest type gives the widest subtile.
-            self.epi_tile = epi_tile_for(cutlass.Float4E2M1FN)
+            if not self.efc.jit.tensors_with_short_rows(self.epi_tile):
+                break
         log(f"{self.epi_tile = !s}")
 
         # Shared memory capacity of the compilation target.
@@ -2161,8 +2142,8 @@ class DenseGemmEFC:
 
     @staticmethod
     def make_operand_fragments(tiled_mma, sA, sB):
-        """The descriptors of A and B in SMEM that ``issue_k_tile_gemm`` takes, for every
-        K block of a stage.  Override point for subclasses that cut K otherwise."""
+        """The SMEM descriptors of every K block that ``issue_k_tile_gemm`` takes.
+        Override point for subclasses that cut K otherwise."""
         return tiled_mma.make_fragment_A(sA), tiled_mma.make_fragment_B(sB)
 
     def issue_k_tile_gemm(
@@ -2508,28 +2489,21 @@ class DenseGemmEFC:
         """What the epilogue's body needs for one pass over one subtile."""
         retile_t2r_fragment = self.efc.kernel.retile_t2r_fragment
         log(f"retile_t2r_fragment = {retile_t2r_fragment!s}")
-        # Use a SimpleNamespace to pass easily some local content as
-        # an extensible class compatible with CuTe DSL
-        # implementation.
+        # Use a SimpleNamespace to pass easily some local content as an extensible
+        # class compatible with CuTe DSL implementation.
         epilogue_context = types.SimpleNamespace()
-        # Surface the cross-warp sync barrier so
-        # ``Tensor.reduce`` (called from the user
-        # epilogue body) can use it for the
-        # warpgroup-wide fold step.  Reusing the
-        # already-allocated ``epilogue_sync_barrier``
-        # (128-thread cooperative barrier across the 4
-        # epi warps) avoids spending a second hardware
-        # barrier slot for the reduce path.
+        # Surface the cross-warp sync barrier so ``Tensor.reduce`` (called from the
+        # user epilogue body) can use it for the warpgroup-wide fold step.  Reusing
+        # the already-allocated ``epilogue_sync_barrier`` (128-thread cooperative
+        # barrier across the 4 epi warps) avoids spending a second hardware barrier
+        # slot for the reduce path.
         epilogue_context.reduce_barrier = epilogue_sync_barrier
-        # Load the accumulator cast to the epi_dtype used to do all
-        # the computations in the epilogue.  Retile to the
-        # per-subtile layout the store path expects (R2S when there
-        # is a TMA D, T2R when all D are direct -- see
-        # ``copy_and_partition_supplemental_rmem_tensors`` for the
-        # selection logic).
-        # Surface the retiled register fragment before the
-        # ``.load()`` so ``Configuration.accum_split`` can take a
-        # strided view of it in layout space.
+        # Load the accumulator cast to the epi_dtype used to do all the computations
+        # in the epilogue.  Retile to the per-subtile layout the store path expects
+        # (R2S when there is a TMA D, T2R when all D are direct -- see
+        # ``copy_and_partition_supplemental_rmem_tensors`` for the selection logic).
+        # Surface the retiled register fragment before the ``.load()`` so
+        # ``Configuration.accum_split`` can take a strided view of it in layout space.
         epilogue_context.acc_frag = retile_t2r_fragment(tTR_rAcc)
         # The registers hold the accumulator only after this wait.
         self.wait_for_accumulator()
@@ -2537,11 +2511,9 @@ class DenseGemmEFC:
             self.efc.kernel.accum_split_across_lanes
         )
         epilogue_context.acc_vec = epilogue_context.acc_frag.load().to(self.epi_dtype)
-        # Surface the current subtile coordinates so a
-        # non-scalar ``Tensor.reduce`` can slice its
-        # per-subtile destination partition (the kept-axis
-        # addresses differ per subtile, unlike the scalar
-        # case's single address).
+        # Surface the current subtile coordinates so a non-scalar ``Tensor.reduce``
+        # can slice its per-subtile destination partition (the kept-axis addresses
+        # differ per subtile, unlike the scalar case's single address).
         epilogue_context.subtile_idx = subtile_idx
         epilogue_context.d_buffer = d_buffer
         epilogue_context.mma_tile_coord_mnl = mma_tile_coord_mnl
@@ -2552,9 +2524,8 @@ class DenseGemmEFC:
         )
         log(f"epilogue_context.acc_vec = {epilogue_context.acc_vec!s}")
 
-        # For direct-read tensors, fire the per-subtile
-        # GMEM->register copy that fills the register fragment
-        # ``load_setup`` will hand to the body via
+        # For direct-read tensors, fire the per-subtile GMEM->register copy that fills
+        # the register fragment ``load_setup`` will hand to the body via
         # ``epilogue_context.load[name]``.
         self.efc.kernel.load_direct_read_tensors_per_subtile(
             mma_tile_coord_mnl, subtile_idx, piece
@@ -2563,7 +2534,7 @@ class DenseGemmEFC:
         epilogue_context.is_first_pass = is_first_pass
         epilogue_context.piece = piece
         if cutlass.const_expr(self.efc.group_size is not None):
-            epilogue_context.group_reduce = common_efc.GroupReducer(
+            epilogue_context.group_reduce = GroupReducer(
                 self.efc.group_size,
                 statistics,
                 is_first_pass,
@@ -2586,7 +2557,7 @@ class DenseGemmEFC:
     ):
         """The first pass over a group that several subtiles hold: run the epilogue on
         each of them for the group's ``statistics`` only."""
-        common_efc.GroupReducer.reset(statistics, self.efc.group_ops)
+        GroupReducer.reset(statistics, self.efc.group_ops)
         # Backwards, so that the registers hold the first subtile at the end.
         for i in cutlass.range(self.efc.kernel.group_subtiles - 1, -1, -1):
             subtile_idx = first_subtile_idx + i
@@ -2623,8 +2594,8 @@ class DenseGemmEFC:
     ):
         """Run the epilogue on one subtile, whose accumulator is in ``tTR_rAcc``:
         load the supplemental tensors, compute, store."""
-        # Wait for the staged supplemental loads (TMA and/or
-        # cp.async) on the single load pipeline.
+        # Wait for the staged supplemental loads (TMA and/or cp.async) on the single
+        # load pipeline.
         if cutlass.const_expr(self.efc.kernel.smem_read and loads):
             c_pipeline.consumer_wait(c_pipeline_consumer_state)
             mark_mlir("cpasync cons: waited")
@@ -2640,8 +2611,7 @@ class DenseGemmEFC:
             space="cta",
         )
         if cutlass.const_expr(self.efc.kernel.smem_read and loads):
-            # One lane releases the stage for the whole warp, so
-            # it waits for every lane's loads.
+            # One lane releases the stage for its warp, after every lane's loads.
             cute.arch.sync_warp()
             c_pipeline.consumer_release(c_pipeline_consumer_state)
             mark_mlir("cpasync cons: released")
@@ -2662,11 +2632,9 @@ class DenseGemmEFC:
         # Execute the EFC epilogue.
         self.efc.kernel.epilogue_computation(epilogue_context)
 
-        # For direct-write tensors, drain the register
-        # fragment the body just wrote into to GMEM.  This
-        # runs on every epilogue warp (each thread writes its
-        # own slice), independently of the TMA-store warp gate
-        # below.
+        # For direct-write tensors, drain the register fragment the body just wrote
+        # into to GMEM.  This runs on every epilogue warp (each thread writes its own
+        # slice), independently of the TMA-store warp gate below.
         self.efc.kernel.store_direct_written_tensors_per_subtile(
             mma_tile_coord_mnl, subtile_idx
         )
@@ -3375,7 +3343,7 @@ class DenseGemmEFC:
                 #
                 if is_leader_cta:
                     if cutlass.const_expr(self.use_2cta_instrs):
-                        _paired.wait_for_ctas(
+                        _helpers.wait_for_ctas(
                             acc_pipeline.sync_object_empty.get_barrier(
                                 acc_producer_state.index
                             ),
@@ -3459,7 +3427,7 @@ class DenseGemmEFC:
             #
             if cutlass.const_expr(self.use_2cta_instrs):
                 if is_leader_cta:
-                    _paired.drain(acc_pipeline, acc_producer_state)
+                    _helpers.drain(acc_pipeline, acc_producer_state)
             else:
                 acc_pipeline.producer_tail(acc_producer_state)
         #
@@ -3555,7 +3523,7 @@ class DenseGemmEFC:
                 #
                 acc_pipeline.consumer_wait(acc_consumer_state)
                 if cutlass.const_expr(self.use_2cta_instrs):
-                    _paired.fence_tmem_after_wait()
+                    _helpers.fence_tmem_after_wait()
 
                 # Group together the EPI_M, EPI_M which are starting at group 3.
                 # (T2R, T2R_M, T2R_N, (EPI_M, EPI_M))
@@ -3642,10 +3610,10 @@ class DenseGemmEFC:
                 # Async arrive accumulator buffer empty
                 #
                 if cutlass.const_expr(self.use_2cta_instrs):
-                    _paired.fence_tmem_reads()
+                    _helpers.fence_tmem_reads()
                     cute.arch.sync_warp()
                     with cute.arch.elect_one():
-                        _paired.signal_cta(
+                        _helpers.signal_cta(
                             acc_pipeline.sync_object_empty.get_barrier(
                                 acc_consumer_state.index
                             ),
@@ -3667,10 +3635,10 @@ class DenseGemmEFC:
             #
             tmem.relinquish_alloc_permit()
             if cutlass.const_expr(self.use_2cta_instrs):
-                _paired.fence_tmem_reads()
+                _helpers.fence_tmem_reads()
                 epilogue_sync_barrier.arrive_and_wait()
                 if warp_idx == self.epilogue_warp_id[0]:
-                    _paired.free_tmem(
+                    _helpers.free_tmem(
                         tmem_ptr,
                         self.num_tmem_alloc_cols,
                         storage.tmem_dealloc_mbar.ptr,
@@ -3708,19 +3676,6 @@ class DenseGemmEFC:
     epilogue_gmem_copy_and_partition_non_tma = (
         _helpers.epilogue_gmem_copy_and_partition_non_tma
     )
-
-    def tile_buffer_extent(self, attributes) -> int:
-        """Exact extent of the SMEM buffer of a kept-axis reduce destination
-        or of a vector loaded once per tile.
-
-        The kernel's buffer view is the ``mma_tiler`` output tile with the
-        other axis zero-strided, so its cosize is exactly the kept axis's
-        tile extent -- also under 2-CTA MMA, where the tile is the whole
-        (2m, n) instruction tile.  The planner's SMEM budget
-        (``compute_stages``) and the allocator (``allocate_smem``) must
-        agree on this size, so both call this single helper.
-        """
-        return self.mma_tiler[attributes.kept_tile_axis]
 
     def _ab_bytes_per_stage(self) -> int:
         """SMEM bytes of one stage of A and B, and of their scale factors."""
@@ -4428,15 +4383,8 @@ class DenseGemmEFC:
             **options,
         )
         # The columns that a subtile loads, and so the legal periods, are known now.
-        self._check_tables(
-            dict(zip(self.efc.epilogue_parameter_names, supplemental_arguments))
-        )
+        self.check_arguments(*operands, stream, *supplemental_arguments)
         return CompiledGemm(kernel, self.check_arguments)
-
-    def _check_tables(self, supplemental):
-        for name, mode, is_matrix in self.efc.repeated_tables:
-            columns = self.repeat_columns if is_matrix else 1
-            common_efc.check_table(name, supplemental[name], mode, columns)
 
     @staticmethod
     def _check_operand_majors(a, b):
@@ -4462,18 +4410,5 @@ class DenseGemmEFC:
         names = self.efc.epilogue_parameter_names
         supplemental = dict(zip(names, arguments[-len(names) :]))
         shape_mnl = (a.shape[0], b.shape[0], a.shape[2])
-        check_shapes(self.efc.parameter_attributes, supplemental, shape_mnl)
-        self._check_tables(supplemental)
-        for name, tile_modes, *copy in self.efc.staged_tile_modes:
-            check_strides(name, supplemental[name], tile_modes, *copy)
-        for name, argument in supplemental.items():
-            output_name = self.efc.parameter_attributes[name].scales_of
-            if output_name is not None:
-                output = supplemental[output_name]
-                num_parts = self.efc.parameter_attributes[output_name].accum_split_parts
-                output_shape = (
-                    shape_mnl[0],
-                    shape_mnl[1] // (num_parts or 1),
-                    shape_mnl[2],
-                )
-                check_block_scales(name, argument, output_name, output, output_shape)
+        attributes = self.efc.parameter_attributes
+        check_tensors(attributes, supplemental, shape_mnl, self.repeat_columns)

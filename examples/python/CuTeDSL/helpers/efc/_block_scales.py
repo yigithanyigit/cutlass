@@ -28,9 +28,7 @@
 
 """Block-scaled epilogue outputs (NVFP4, MXFP8): ``Tensor.store(value, scales=...)``.
 
-Every block of consecutive columns of a row gets one scale, computed from the
-largest magnitude of the block.  The scales are written in the scale-factor atom
-layout, so that the output can be an operand of the next block-scaled GEMM.
+Every block of adjacent columns of a row gets one scale, from its largest magnitude.
 """
 
 import dataclasses
@@ -54,12 +52,9 @@ _FP32_MAX = 3.40282346638528859812e38
 def num_scale_elements(rows: int, columns: int, batch: int, block_size: int) -> int:
     """Element count of the scale buffer of a ``(rows, columns, batch)`` matrix, in
     whole atoms."""
-    num_scales = cute.ceil_div(columns, block_size)
-    return (
-        batch
-        * cute.round_up(rows, SCALE_ATOM_ROWS)
-        * cute.round_up(num_scales, SCALE_ATOM_SCALES)
-    )
+    rows = cute.round_up(rows, SCALE_ATOM_ROWS)
+    num_scales = cute.round_up(cute.ceil_div(columns, block_size), SCALE_ATOM_SCALES)
+    return batch * rows * num_scales
 
 
 @dataclasses.dataclass(frozen=True)
@@ -70,11 +65,11 @@ class BlockPartition:
     lane_bits: tuple  # thread index bits that select a part of a block, in a warp
     warp_bits: tuple  # the same, between warps
     scales_per_store: int  # scales of consecutive blocks that are written as one word
-    num_parts: int = 1  # accumulator columns per column of the output
+    num_parts: int  # accumulator columns per column of the output
 
 
 def partition_blocks(
-    coordinates_of, num_threads: int, step_n: int, block_size: int, num_parts: int = 1
+    coordinates_of, num_threads: int, step_n: int, block_size: int, num_parts: int
 ):
     """Find the registers and threads that share a block.
 
@@ -185,32 +180,27 @@ def _write_scales(scales, codes, coordinates, partition, thread, shape_mnl):
                 cute.recast_ptr(address, dtype=word_dtype).store(word_dtype(word))
 
 
-def store_scales(
-    value,
-    scales,
-    norm_constant,
-    dtype,
-    partition,
-    coordinates,
-    shape_mnl,
-    thread,
-    num_threads,
-    scratch,
-    barrier,
-):
-    """Compute and write the scales of ``value``, and return ``value`` divided by them.
+def store_scales(kernel, context, name, value, scales_name, norm_constant):
+    """Write the block scales of ``value``, which the epilogue stores to the parameter
+    ``name``, to the parameter ``scales_name``, and return ``value`` divided by them.
 
     With the steps and the order of C++ EVT's ``BlockScaleFactorRowStore``, so the
     bits agree: ``scale = peak * (norm / largest)`` rounded to the scale dtype, then
     ``value * (norm / scale)``.
-
-    :param scales: The scale buffer.
-    :param coordinates: The ``(m, n, l)`` of each accumulator register.
-    :param thread: This thread's index among those of the epilogue.
-    :param num_threads: The number of those threads.
-    :param scratch: SMEM that nothing else uses until the next barrier.
     """
+    dtype = kernel.efc.jit.tensor_dtype[name]
     scale_dtype, block_size, largest = BLOCK_SCALED_OUTPUTS[dtype]
+    partition, thread = kernel.block_partitions[name], kernel.epi_tidx
+    rows, columns, batches = kernel.output_shape_mnl
+    # This subtile's output stage is free until the codes are stored to it.
+    stage = kernel.smem_written[name][(None, None, context.d_buffer)]
+    scratch = cute.make_tensor(
+        cute.recast_ptr(stage.iterator, dtype=cutlass.Float32),
+        cute.make_layout(cute.size_in_bytes(stage.element_type, stage.layout) // 4),
+    )
+    coordinates = kernel.subtile_coordinates(context)
+    shape_mnl = rows, columns // partition.num_parts, batches
+
     fragment = cute.make_rmem_tensor(value.shape, cutlass.Float32)
     fragment.store(value.to(cutlass.Float32))
     flat = cute.group_modes(fragment, 0, cute.rank(fragment))
@@ -228,12 +218,13 @@ def store_scales(
             peak = cute.arch.fmax(peak, other, nan=True)
         peaks[i] = peak
     if partition.warp_bits:
-        if cute.size(scratch) < num_threads * num_blocks:
+        num_maxima = 32 * len(kernel.operation.epilogue_warp_id) * num_blocks
+        if cute.size(scratch) < num_maxima:
             raise ValueError(
                 f"An output stage of {cute.size(scratch) * 4} bytes cannot hold "
-                f"{num_threads * num_blocks} block maxima."
+                f"{num_maxima} block maxima."
             )
-        _fold_across_warps(peaks, partition, scratch, thread, barrier)
+        _fold_across_warps(peaks, partition, scratch, thread, context.reduce_barrier)
 
     norm_constant = cutlass.Float32(norm_constant)
     norm_down = norm_constant * cute.arch.rcp_approx(cutlass.Float32(largest))
@@ -242,7 +233,8 @@ def store_scales(
     factors = cute.make_rmem_tensor(num_blocks, scale_dtype)
     factors.store(peaks.load().to(scale_dtype))
     view = cute.make_tensor(
-        scales.iterator, blockscaled_utils.tile_atom_to_shape_SF(shape_mnl, block_size)
+        kernel.parameter[scales_name].iterator,
+        blockscaled_utils.tile_atom_to_shape_SF(shape_mnl, block_size),
     )
     codes = factors.load().bitcast(cutlass.Uint8)
     _write_scales(view, codes, coordinates, partition, thread, shape_mnl)
@@ -250,9 +242,9 @@ def store_scales(
     if scale_dtype is cutlass.Float8E8M0FNU:
         # The inverse of 2^e is 2^-e: exact, and not flushed at the ends of the range.
         inverse = (cutlass.Uint8(254) - codes).bitcast(scale_dtype)
-        inverse = inverse.to(cutlass.Float32)
     else:
-        inverse = factors.load().to(cutlass.Float32)
+        inverse = factors.load()
+    inverse = inverse.to(cutlass.Float32)
     for i, registers in enumerate(partition.blocks):
         factor = inverse[i]
         if scale_dtype is not cutlass.Float8E8M0FNU:

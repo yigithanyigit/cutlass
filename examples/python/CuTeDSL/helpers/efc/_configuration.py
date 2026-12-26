@@ -47,16 +47,15 @@ import cutlass
 """
 CUTLASS EFC Framework
 """
-from . import _repeat
 from ._helpers import (
     ACTIVATION_FUNCTIONS,
     SplitPart,
     analysis_result_of,
-    split_factor_of,
     check_accum_split_fragment,
     log,
     maximum,
     minimum,
+    split_factor_of,
 )
 from ._phase import Phase
 from ._remap import torch_tensor_remap_modes
@@ -78,9 +77,9 @@ def _sigmoid_f32(xf):
     Shared by ``Configuration.sigmoid`` and ``Configuration.silu`` so the
     gated unit multiplies the unrounded float32 sigmoid.
 
-    The approximate reciprocal is right to one unit in the last place.  The exact one has a
-    branch per element, for exponents that a value of one or more does not have.  A sigmoid
-    below the smallest normal number, for ``x`` under -87.3, becomes zero.
+    The approximate reciprocal is right to one unit in the last place, without the
+    exact one's branch per element.  Below the smallest normal number, for ``x``
+    under -87.3, it is zero.
     """
     frag = cutlass.cute.make_rmem_tensor(xf.shape, cutlass.Float32)
     frag.store(1.0 + cutlass.cute.exp(-xf))
@@ -340,14 +339,10 @@ class Configuration:
     def accum_join(self, *parts):
         """Put ``accum_split`` parts next to each other again, in full width.
 
-        The inverse of ``accum_split``: element ``num_parts * i + p`` of a
-        row is element ``i`` of ``parts[p]``::
+        Element ``num_parts * i + p`` of a row is element ``i`` of ``parts[p]``::
 
             a, b = efc_config.accum_split(2)
             D.store(efc_config.accum_join(b, a))    # swap neighbour columns
-
-        The result has the accumulator's width and combines with every
-        value that has it.
 
         :param parts: One value per part of the epilogue's split, each made
             of parts and scalars.
@@ -377,11 +372,6 @@ class Configuration:
                 device = self.accum_value.device
                 parts = [torch.as_tensor(part, device=device) for part in parts]
                 return torch.stack(torch.broadcast_tensors(*parts), 2).flatten(1, 2)
-
-            case _:
-                raise NotImplementedError(
-                    f"accum_join() not implemented for phase {self.phase}"
-                )
 
     def _accum_join_fragment(self, parts):
         """Write the parts through the view that ``_accum_split_fragment`` reads,
@@ -420,25 +410,23 @@ class Configuration:
     def group_reduce(self, value, group: int, op=cutlass.cute.ReductionOp.ADD):
         """Reduce ``value`` over groups of ``group`` adjacent columns of each row.
 
-        Element ``n`` of the result is the reduction over the columns
-        ``n // group * group`` to ``n // group * group + group - 1`` that the
-        output has.  So this scales every group to a mean square of one::
+        Every element receives the reduction over its group, folded in ``Float32``.
+        So this scales every group to a mean square of one::
 
             x = efc_config.accum()
             mean = efc_config.group_reduce(x * x, 128) / 128
             D.store(x * efc_config.rsqrt(mean + eps))
 
-        The fold runs in ``Float32``.  A group that is larger than a subtile
-        takes a second pass over the accumulator, and the epilogue up to the
-        statistic runs twice.
+        With a group larger than a subtile, the epilogue up to the statistic runs
+        twice.  There ``value`` must not depend on a tensor that passes through shared
+        memory per subtile (every matrix by default) or on another statistic.
 
-        :param value: A value of full width.  For a group larger than a
-            subtile it must not depend on a tensor that passes through shared
-            memory per subtile (every matrix by default) or on another statistic.
-        :param group: The size of a group; it must divide the MMA tile's N, and
-            it is the same for all statistics of an epilogue.
+        :param value: A value of full width.
+        :param group: The size of a group, which divides the MMA tile's N, the same
+            for all statistics of an epilogue.
         :param op: ``ADD``, ``MAX`` or ``MIN``.
         :return: The reductions, in the shape and type of ``value``.
+        :raises ValueError: If one of these does not hold.
         """
         match self.phase:
             case Phase.ParameterAnalysis:
@@ -472,26 +460,19 @@ class Configuration:
                 groups.index_reduce_(1, of_column, x, name, include_self=False)
                 return groups[:, of_column].to(value.dtype)
 
-            case _:
-                raise NotImplementedError(
-                    f"group_reduce() not implemented for phase {self.phase}"
-                )
-
     def piecewise(self, limits, *functions):
         """The value of ``functions[0]()`` in the columns before ``limits[0]``, of
         ``functions[1]()`` from there to ``limits[1]``, and so on::
 
             D.store(efc_config.piecewise((6144,), lambda: normalize(x), lambda: x))
 
-        An MMA tile computes its own piece only, with the staged loads and the statistics
-        that this piece needs, so a cheap piece costs little.  The limits must be multiples
-        of the MMA tile's N; ``where`` with ``column_index`` takes any column, and computes
-        both sides.
+        An MMA tile computes its own piece only, so a cheap piece costs little.
+        ``where`` with ``column_index`` takes any column, and computes both sides.
 
-        :param limits: The ascending columns at which a new piece starts, constants of the
-            kernel.
-        :param functions: One function without parameters per piece, that returns its value.
-            They must not change anything outside, as a tile runs only one of them.
+        :param limits: The ascending columns at which a new piece starts, constant
+            multiples of the MMA tile's N.
+        :param functions: One function without parameters per piece, that returns its
+            value and changes nothing outside.
         :raises ValueError: If the widths differ, or a function stores or reduces.
         """
         pieces = self.efc.pieces
@@ -513,19 +494,14 @@ class Configuration:
                 ranges = zip(values, bounds, bounds[1:])
                 return torch.cat([v[:, low:high] for v, low, high in ranges], 1)
 
-            case _:
-                raise NotImplementedError(
-                    f"piecewise() not implemented for phase {self.phase}"
-                )
-
     def column_index(self):
         """The output column of every element, for a condition or a schedule along N::
 
             is_left = efc_config.column_index() < limit
             D.store(efc_config.where(is_left, a, b))
 
-        :raises ValueError: If the epilogue does not compute in ``Float32``, the type
-            of the result: narrower types cannot hold every column.
+        :raises ValueError: If the epilogue does not compute in ``Float32``: narrower
+            types cannot hold every column.
         """
         match self.phase:
             case Phase.ParameterAnalysis:
@@ -551,11 +527,6 @@ class Configuration:
                     self.accum_value.shape[1], device=self.accum_value.device
                 )
                 return n[None, :, None].float().expand_as(self.accum_value)
-
-            case _:
-                raise NotImplementedError(
-                    f"column_index() not implemented for phase {self.phase}"
-                )
 
     def _accum_split_fragment(self, num_parts: int, fragment) -> tuple:
         """Take ``num_parts`` strided views of a register fragment with the
@@ -746,10 +717,8 @@ class Configuration:
                 # tensor using the accumulator shape as the output (m, n, l).
                 remapped = torch_tensor_remap_modes(
                     self.args[source.name],
-                    _repeat.view_shape(
-                        tuple(self.accum_value.shape),
-                        self.args[source.name],
-                        self.efc.parameter_attributes[mangled_name],
+                    self.efc.parameter_attributes[mangled_name].view_shape(
+                        tuple(self.accum_value.shape), self.args[source.name]
                     ),
                     source_mode_map,
                 )

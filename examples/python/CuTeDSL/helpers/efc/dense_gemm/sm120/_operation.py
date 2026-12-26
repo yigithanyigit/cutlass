@@ -38,12 +38,7 @@ runs the epilogue of the tile before::
     group 1:     wait    | multiply t1 | epilogue t1 | multiply t3
 
 An order barrier hands over the two turns.  One group at most is in the epilogue,
-so the groups share every epilogue buffer in SMEM.
-
-The epilogue itself is the SM100 one.  What it needs from the GEMM comes from
-the thread layout of the warp-level MMA: the elements a thread holds in a
-subtile, and their accumulators.  The kernel follows
-``cute_ext/blackwell/dense_gemm/sm120_dense_block_scaled_gemm_persistent_pingpong.py``.
+so the groups share every epilogue buffer in SMEM.  The epilogue is the SM100 one.
 """
 
 import math
@@ -68,8 +63,7 @@ _THREADS_PER_GROUP = 32 * _WARPS_PER_GROUP
 # Registers per thread of the loading and of the multiplying warps.
 _LOAD_REGISTERS = 40
 _MMA_REGISTERS = 232
-# M and N of the MMA tile.  Tiles of half the size keep more SMs busy when a GEMM has fewer
-# tiles than the GPU has SMs.
+# M and N of the MMA tile.  Half the size keeps more SMs busy with a small GEMM.
 _TILERS = ((128, 128), (128, 64))
 # The epilogue's unit of work, as C++ EVT chooses it for warp-level MMAs.
 _EPI_TILE = (64, 32)
@@ -123,9 +117,7 @@ class _PingpongMixin:
     def check_valid_mma_tiler_and_cluster_shape(
         self, a_dtype, b_dtype, *, mma_tiler_mn=None
     ):
-        self._check_tiler_and_cluster(mma_tiler_mn or self.mma_tiler_mn)
-
-    def _check_tiler_and_cluster(self, mma_tiler_mn):
+        mma_tiler_mn = mma_tiler_mn or self.mma_tiler_mn
         if self.use_2cta_instrs or tuple(self.cluster_shape_mn) != (1, 1):
             raise ValueError("SM120 has no two-CTA MMA and no clusters.")
         if tuple(mma_tiler_mn) not in _TILERS:
@@ -157,7 +149,7 @@ class _PingpongMixin:
     def _create_tiled_mma(self):
         """The warp-level MMA, tiled over the four warps of a group."""
         self.check_valid_dtypes(self.a_dtype, self.b_dtype)
-        self._check_tiler_and_cluster(self.mma_tiler[:2])
+        self.check_valid_mma_tiler_and_cluster_shape(self.a_dtype, self.b_dtype)
         mma_op = self._make_mma_op()
         # Each warp has 16 adjacent columns, a block of NVFP4 scales, for every type.
         perm_m, perm_n, _ = sm120_utils.get_permutation_mnk(self.mma_tiler, 16, False)
@@ -182,8 +174,8 @@ class _PingpongMixin:
 
     @property
     def _tiles_per_scale_block(self):
-        """The tiles along N that share an indivisible block of B's scale factors, which has
-        128 columns.  Each of them loads the whole block."""
+        """The tiles along N that share, and each load, an indivisible block of B's
+        scale factors, which has 128 columns."""
         return max(1, SCALE_ATOM_ROWS // self.mma_tiler[1])
 
     def _load_tiles(self):
@@ -237,27 +229,22 @@ class _PingpongMixin:
     def _create_mainloop_arguments(self, a, b, sfa, sfb):
         """The tiled MMA, then a TMA atom, tensor and staged SMEM layout for each
         operand.  ``sfa`` and ``sfb`` are None without scale factors."""
-        tma_atoms, tma_tensors = [], []
-        operands = (a, b, sfa, sfb) if self.has_scale_factors else (a, b)
-        for i, (operand, layout, tile) in enumerate(
-            zip(operands, self.ab_smem_layouts, self._load_tiles())
-        ):
-            tma_atom, tma_tensor = cpasync.make_tiled_tma_atom(
-                cpasync.CopyBulkTensorTileG2SOp(),
-                operand,
-                cute.slice_(layout, (None, None, 0)),
-                tile,
-                internal_type=cutlass.Int16 if i >= 2 else None,
+        # Without scale factors there are two layouts.
+        operands = zip((a, b, sfa, sfb), self.ab_smem_layouts, self._load_tiles())
+        tma_atoms, tma_tensors = zip(
+            *(
+                cpasync.make_tiled_tma_atom(
+                    cpasync.CopyBulkTensorTileG2SOp(),
+                    operand,
+                    cute.slice_(layout, (None, None, 0)),
+                    tile,
+                    internal_type=cutlass.Int16 if i >= 2 else None,
+                )
+                for i, (operand, layout, tile) in enumerate(operands)
             )
-            tma_atoms.append(tma_atom)
-            tma_tensors.append(tma_tensor)
-        self.num_tma_load_bytes = self._ab_bytes_per_stage()
-        return (
-            self._tiled_mma,
-            tuple(tma_atoms),
-            tuple(tma_tensors),
-            self.ab_smem_layouts,
         )
+        self.num_tma_load_bytes = self._ab_bytes_per_stage()
+        return self._tiled_mma, tma_atoms, tma_tensors, self.ab_smem_layouts
 
     def wait_for_accumulator(self):
         """The MMAs are synchronous."""
@@ -330,7 +317,6 @@ class _PingpongMixin:
             source = thr_copy.partition_S(smem[i])
             destination = thr_copy.retile(registers[i])
             if i >= 2:
-                # The scale layouts have stride 0 along replicated modes.
                 source = cute.filter_zeros(source)
                 destination = cute.filter_zeros(destination)
             operands.append((tiled_copy, source, destination))
@@ -340,7 +326,7 @@ class _PingpongMixin:
         """Load one K block of each operand from SMEM to registers."""
         for i, (tiled_copy, source, destination) in enumerate(operands):
             if i == 3 and self._tiles_per_scale_block > 1:
-                # Four scales of columns 0 to 31 are followed by those of columns 32 to 63.
+                # Four scales of columns 0 to 31 are followed by those of 32 to 63.
                 position = tile_index_n % self._tiles_per_scale_block
                 offset = position * (self.mma_tiler[1] // 32 * SCALE_ATOM_SCALES)
                 source = cute.make_tensor(source.iterator + offset, source.layout)
@@ -697,9 +683,9 @@ class _PingpongMixin:
 class DenseGemmEFCSm120(_PingpongMixin, DenseGemmEFC):
     """SM120 dense GEMM with EFC epilogue fusion, for BF16, F16 and FP8 operands.
 
-    Same interface as ``DenseGemmEFC``.  There is no two-CTA MMA, the cluster is one
-    CTA, the MMA tiler is (128, 128) or (128, 64), the accumulator is fp32, and A and B have one
-    dtype and are contiguous along K.
+    Same interface as ``DenseGemmEFC``.  The cluster is one CTA, the MMA tiler
+    (128, 128) or (128, 64), the accumulator fp32, and A and B have one dtype and are
+    contiguous along K.
     """
 
     def _make_mma_op(self):
@@ -709,11 +695,8 @@ class DenseGemmEFCSm120(_PingpongMixin, DenseGemmEFC):
 
 
 class DenseGemmEFCBlockScaledSm120(_PingpongMixin, DenseGemmEFCBlockScaled):
-    """SM120 block-scaled (MXFP8, NVFP4) dense GEMM with EFC epilogue fusion.
-
-    Same interface as ``DenseGemmEFCBlockScaled``, with the limits of
-    ``DenseGemmEFCSm120``.
-    """
+    """SM120 block-scaled (MXFP8, NVFP4) dense GEMM with EFC epilogue fusion, like
+    ``DenseGemmEFCBlockScaled`` with the limits of ``DenseGemmEFCSm120``."""
 
     def _make_mma_op(self):
         is_fp4 = self.a_dtype is cutlass.Float4E2M1FN

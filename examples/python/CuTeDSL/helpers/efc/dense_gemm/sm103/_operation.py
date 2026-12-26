@@ -42,7 +42,7 @@ from cutlass.cutlass_dsl import CuTeDSL
 
 from ..sm100 import DenseGemmEFCBlockScaled
 
-# A descriptor addresses SMEM in chunks of 16 bytes: 32 fp4 elements, which have 2 scales.
+# A descriptor addresses SMEM in chunks of 16 bytes: 32 fp4 elements with 2 scales.
 _CHUNK_K = 32
 _CHUNK_SCALES = 2
 # The first chunk of each of the three instructions of a K tile: K = 0, 96 and 192.
@@ -59,7 +59,7 @@ class DenseGemmEFCBlockScaledSm103(DenseGemmEFCBlockScaled):
         return self.a_dtype is cutlass.Float4E2M1FN
 
     def check_valid_dtypes(self, a_dtype, b_dtype):
-        """See ``DenseGemmEFC.check_valid_dtypes``; only SM103 has the K=96 instruction."""
+        """See ``DenseGemmEFC.check_valid_dtypes``; K=96 needs SM103."""
         super().check_valid_dtypes(a_dtype, b_dtype)
         target = CuTeDSL._get_dsl().get_arch_enum()
         if a_dtype is cutlass.Float4E2M1FN and target is not Arch.sm_103a:

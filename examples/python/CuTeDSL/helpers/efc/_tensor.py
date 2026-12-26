@@ -56,7 +56,7 @@ from cutlass.cute.typing import Float32, Int32, Uint32
 """
 CUTLASS EFC Framework
 """
-from . import _repeat
+from . import _block_scales
 from ._helpers import SplitPart, log, split_factor_of
 from ._phase import Phase
 
@@ -359,11 +359,8 @@ def _emit_warpgroup_reduce(
 
 @cute.jit
 def _mask_out_of_bounds(value, in_bounds, identity):
-    """Replace the elements of a partial tile that lie outside the output by
-    the reduction's identity, so they do not contribute.
-
-    ``value`` may be an ``accum_split`` part, whose element ``i`` comes from
-    column ``i * num_parts`` of the fragment and its neighbours."""
+    """Replace the elements that lie outside the output by the reduction's identity.
+    Element ``i`` of an ``accum_split`` part comes from column ``i * num_parts``."""
     frag = cute.make_rmem_tensor(value.shape, value.dtype)
     frag.store(value)
     flat = cute.group_modes(frag, 0, cute.rank(frag))
@@ -392,13 +389,12 @@ def _count_distinct_offsets(frag):
 
 
 def _fold_by_destination(value, op, smem_frag):
-    """Fold in registers the elements of ``value`` that share a destination.
+    """Fold in registers the elements of ``value`` that share a destination, and so an
+    offset in ``smem_frag``, the thread's view of the per-tile buffer.
 
-    ``smem_frag`` is the thread's view of the per-tile buffer: positions that
-    differ only in a folded axis have the same, compile-time, offset in it.
-    Returns ``(position, offset, partial)`` per distinct offset, where
-    ``position`` is the first fragment position folded into ``partial``, the one
-    with the smallest coordinates: if it is past the output, so are the others.
+    :return: ``(position, offset, partial)`` per distinct offset.  ``position`` is the
+        first one folded, with the smallest coordinates: if it is past the output, so
+        are the others.
     """
     frag = cute.make_rmem_tensor(smem_frag.shape, value.dtype)
     frag.store(value)
@@ -408,13 +404,12 @@ def _fold_by_destination(value, op, smem_frag):
     for i in range(cute.size(smem_flat)):
         offset = int(cute.crd2idx(i, smem_flat.layout))
         if offset in folds:
-            position, partial = folds[offset]
-            folds[offset] = position, _op_combine(op, value.dtype, partial, frag[i])
+            position, _, partial = folds[offset]
+            partial = _op_combine(op, value.dtype, partial, frag[i])
         else:
-            folds[offset] = i, frag[i]
-    return [
-        (position, offset, partial) for offset, (position, partial) in folds.items()
-    ]
+            position, partial = i, frag[i]
+        folds[offset] = position, offset, partial
+    return list(folds.values())
 
 
 @cute.jit
@@ -556,12 +551,10 @@ def _emit_axis_reduce_smem_flush(
 def _emit_tile_vector_copies(copies, num_epi_warps, first_epi_warp_id):
     """Copy vectors to SMEM, each split over the epilogue warps.  No barrier here.
 
-    ``copies`` holds ``(smem_buf, vector, valid, extent, first)`` tuples: the
-    first ``valid`` of ``extent`` elements exist, and the slots past them repeat
-    the last one, which only elements outside the output read.  With ``first``
-    the vector repeats after ``valid`` elements and slot 0 takes that one.  All
-    loads start before the first store waits for its value, so the GMEM latencies
-    overlap.
+    ``copies`` holds ``(smem_buf, vector, valid, extent, first)`` tuples: slots past
+    the ``valid`` elements repeat the last one, which only elements outside the output
+    read.  With ``first`` the vector repeats after ``valid`` elements and slot 0 takes
+    that one.  All loads start before the first store, so the GMEM latencies overlap.
     """
     stores = []
     for i in cutlass_dsl.range_constexpr(len(copies)):
@@ -657,11 +650,9 @@ class Transport(enum.Enum):
       whose alignment, vector width or dimensionality cannot be
       expressed as a TMA descriptor.
     * ``TILE_GMEM_LOAD`` -- for a vector broadcast along M or N (read
-      only), and its default.  Before the first subtile of an output
-      tile the epilogue warps copy the tile's part of the vector to
-      SMEM once; every subtile reads it from there.  The other
-      transports treat the vector as a whole ``(M, N)`` matrix and
-      read it again for every subtile.
+      only), and its default.  The epilogue warps copy the vector's part
+      of an output tile to SMEM once; the other transports read the
+      vector again for every subtile.
     * ``SYNC_GMEM_STORE`` -- synchronous direct store (write only).
       Symmetric to ``SYNC_GMEM_LOAD``: the consumer warp emits a
       per-thread ``cute.copy`` from a register fragment to GMEM.
@@ -680,12 +671,7 @@ class Transport(enum.Enum):
     ASYNC_GMEM_LOAD = "async_gmem_load"
 
 
-_LOAD_TRANSPORTS = (
-    Transport.TMA,
-    Transport.TILE_GMEM_LOAD,
-    Transport.SYNC_GMEM_LOAD,
-    Transport.ASYNC_GMEM_LOAD,
-)
+_LOAD_TRANSPORTS = tuple(t for t in Transport if t is not Transport.SYNC_GMEM_STORE)
 _STORE_TRANSPORTS = (Transport.TMA, Transport.SYNC_GMEM_STORE)
 
 
@@ -755,7 +741,7 @@ class Tensor:
         accum_split_parts: int = None
         # The tensor repeats along N (``load(repeat=True)``).
         repeat: bool = False
-        # The pieces of the epilogue that load the tensor, None for the part outside them.
+        # The pieces of the epilogue that load the tensor, None for outside them.
         pieces: set = dataclasses.field(default_factory=set)
         # The name of the tensor to be remapped.
         mapped_source: str = None
@@ -828,8 +814,10 @@ class Tensor:
         @property
         def is_staged(self) -> bool:
             """Whether subtiles of this tensor pass through SMEM on their way
-            from or to GMEM.  A reduction writes GMEM with atomics instead."""
-            return not self.is_direct and self.reduce_op is None
+            from or to GMEM."""
+            if self.degenerate_to_scalar or self.reduce_op is not None:
+                return False
+            return not self.is_direct
 
         @property
         def reduce_folded_axes(self) -> tuple:
@@ -870,8 +858,7 @@ class Tensor:
         @property
         def kept_tile_axis(self) -> int | None:
             """The one axis of the output tile, 0 for M or 1 for N, that a
-            remapped tensor varies along; None when it varies along both or
-            neither."""
+            remapped tensor varies along, if it is one."""
             axes = [axis for axis in self.reduce_kept_axes if axis in (0, 1)]
             return axes[0] if len(axes) == 1 else None
 
@@ -882,6 +869,14 @@ class Tensor:
             return (
                 self.reduce_op is not None or self.transport is Transport.TILE_GMEM_LOAD
             )
+
+        def view_shape(self, output_shape, source) -> tuple:
+            """The shape of this remapped view of ``source``: a tensor that
+            repeats keeps its own extent along N."""
+            if not self.repeat:
+                return output_shape
+            m, _, batches = output_shape
+            return m, source.shape[self.source_mode_map[1]], batches
 
     def __init__(
         self,
@@ -917,10 +912,7 @@ class Tensor:
         """Stamp the copy options on first call; verify on later calls."""
         # ``num_bits_per_copy`` sizes a direct (synchronous or async)
         # GMEM transaction; TMA derives its own transfer width from the
-        # descriptor and a per-tile load moves single elements, so an
-        # explicit width is a meaningless config there.  Reject it loudly
-        # rather than silently ignore it, matching the runtime-side
-        # validation.
+        # descriptor and a per-tile load moves single elements.
         if (
             via in (Transport.TMA, Transport.TILE_GMEM_LOAD)
             and num_bits_per_copy is not None
@@ -1006,8 +998,15 @@ class Tensor:
         )
         match self.phase:
             case Phase.ParameterAnalysis:
-                if repeat:
-                    _repeat.check_load(self.name, self.attributes, via, default_via)
+                if repeat and (self.attributes.source_mode_map or (0, 1))[1] is True:
+                    raise ValueError(
+                        f"Tensor {self.name!r} does not vary along N: it cannot repeat."
+                    )
+                if repeat and via is not default_via:
+                    raise ValueError(
+                        f"load(repeat=True) of {self.name!r} needs the default "
+                        f"transport."
+                    )
                 if self.attributes.is_read and self.attributes.repeat != repeat:
                     raise ValueError(
                         f"Tensor {self.name!r} is loaded with and without repeat."
@@ -1026,11 +1025,7 @@ class Tensor:
                 # A narrowed tensor cannot be read back; see
                 # ``_ensure_split_not_read``.
                 _ensure_split_not_read(self.attributes, self.name)
-                is_staged = (
-                    self.attributes.is_staged
-                    and not self.attributes.degenerate_to_scalar
-                )
-                return SplitPart(1, is_late=is_staged)
+                return SplitPart(1, is_late=self.attributes.is_staged)
 
             case Phase.ThreadOperation:
                 # All paths populate ``epilogue_context.load[name]``:
@@ -1083,11 +1078,11 @@ class Tensor:
         capped at 256 bits".
 
         ``scales`` makes this a block-scaled output, NVFP4 for an fp4 tensor
-        and MXFP8 for an fp8 one: the epilogue computes one scale per 16 or 32
-        columns of a row, writes it to the parameter ``scales`` (a flat buffer in
-        the layout of the operands' scale factors) and stores
-        ``value * norm_constant / scale``.  ``norm_constant`` moves the scales into
-        the range of their type; divide by it when you read the output.
+        and MXFP8 for an fp8 one: the parameter ``scales``, a flat buffer in the
+        layout of the operands' scale factors, receives one scale per 16 or 32
+        columns of a row, and this tensor ``value * norm_constant / scale``.
+        ``norm_constant`` moves the scales into the range of their type; divide
+        by it when you read the output.
         """
         if scales is not None and via is not Transport.TMA:
             raise ValueError(
@@ -1124,7 +1119,8 @@ class Tensor:
                 tRS_rD = self.configuration.epilogue_context.store[self.name]
                 self._check_store_fragment(value, tRS_rD)
                 if scales is not None:
-                    value = self.efc.kernel.store_block_scales(
+                    value = _block_scales.store_scales(
+                        self.efc.kernel,
                         self.configuration.epilogue_context,
                         self.name,
                         value,
@@ -1188,10 +1184,8 @@ class Tensor:
         :raises ValueError: If two stores to this tensor disagree.
         """
         num_parts = split_factor_of(value)
-        if (
-            self.attributes.is_written
-            and self.attributes.accum_split_parts != num_parts
-        ):
+        previous = self.attributes.accum_split_parts
+        if self.attributes.is_written and previous != num_parts:
             raise ValueError(
                 f"Tensor '{self.name}' is stored accum_split parts and a value of "
                 f"full width."
@@ -1308,8 +1302,8 @@ class Tensor:
                     )
                 self.attributes.is_written = True
                 self.attributes.reduce_op = op
-                if split_factor_of(value) is not None:
-                    self.attributes.reduces_split_part = True
+                is_part = split_factor_of(value) is not None
+                self.attributes.reduces_split_part |= is_part
                 # Catch ``load()`` then ``reduce()`` on the same
                 # destination (and, via the mirror in ``Tensor.load``,
                 # the opposite ordering too) -- the cross-CTA atomic

@@ -44,6 +44,7 @@ import os
 
 import cutlass
 import cutlass.cute as cute
+import cutlass.experimental.primitives as prims
 import cutlass.utils.blackwell_helpers as sm100_utils
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.utils.gemm.sm100 import transform_partitioned_tensor_layout
@@ -530,3 +531,59 @@ def epilogue_gmem_copy_and_partition_non_tma(
         num_bits_per_copy=num_bits_per_copy,
     )
     return atom, tTR_rC, tTR_gC, num_bits_per_copy // dtype.width
+
+
+# Signals between the two CTAs of a paired MMA that guard their tensor memory.
+# The pipeline's own calls have the scope of one CTA, so they do not order the TMEM
+# accesses of one CTA with those of the other.  These have cluster scope.  Relaxed, as
+# ``tcgen05.fence`` orders the TMEM accesses around them.
+
+
+def fence_tmem_reads():
+    """Order the TMEM reads of this lane before a barrier among lanes that follows."""
+    prims.tcgen05_fence(prims.Tcgen05Fence.BEFORE_THREAD_SYNC)
+
+
+def fence_tmem_after_wait():
+    """Order the wait before this against the TMEM accesses of this lane that follow."""
+    prims.tcgen05_fence(prims.Tcgen05Fence.AFTER_THREAD_SYNC)
+
+
+def signal_cta(barrier, cta_rank):
+    """Arrive on ``barrier`` in the shared memory of any CTA of the cluster."""
+    prims.mbarrier_arrive(
+        prims.mapa(barrier, cta_rank),
+        count=1,
+        scope=prims.MemScope.CLUSTER,
+        relaxed=True,
+    )
+
+
+@cute.jit
+def wait_for_ctas(barrier, phase):
+    """Wait until the CTAs that signal ``barrier`` have read their TMEM."""
+    while not prims.mbarrier_try_wait_parity(
+        barrier,
+        phase,
+        scope=prims.MBarrierScope.CLUSTER,
+        order=prims.MemOrder.RELAXED,
+    ):
+        pass
+    fence_tmem_after_wait()
+
+
+@cute.jit
+def drain(pipeline, state):
+    """The pipeline's ``producer_tail`` for the CTA that waits: it must not exit while
+    the other one can still signal its shared memory."""
+    for _ in cutlass.range_constexpr(pipeline.num_stages - 1):
+        state.advance()
+    wait_for_ctas(pipeline.sync_object_empty.get_barrier(state.index), state.phase)
+
+
+def free_tmem(tmem_ptr, num_columns, barrier, cta_rank, arch):
+    """Free the TMEM of both CTAs once both have read it.  Every lane of one warp of
+    each CTA calls this."""
+    signal_cta(barrier, cta_rank ^ 1)
+    wait_for_ctas(barrier, 0)
+    cute.arch.dealloc_tmem(tmem_ptr, num_columns, is_two_cta=True, arch=arch)

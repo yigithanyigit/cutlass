@@ -26,12 +26,12 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-"""Statistics over groups of adjacent columns: ``Configuration.group_reduce``.
+"""Statistics over groups of adjacent columns, ``Configuration.group_reduce``, and an
+epilogue in pieces along N, ``Configuration.piecewise``.
 
-Every element of a group receives the reduction over the group.  A thread holds the columns
-that one epilogue subtile has of a row.  A group that is not larger is folded in the thread's
-registers.  A larger one takes two passes over its subtiles: the first runs the epilogue up to
-the statistic and stores nothing, the second one uses the result.
+A thread holds the columns that one subtile has of a row, and folds a group that is not
+larger in its registers.  A larger group takes two passes over its subtiles: the first
+runs the epilogue up to the statistic and stores nothing, the second uses the result.
 """
 
 from __future__ import annotations
@@ -39,13 +39,85 @@ from __future__ import annotations
 import cutlass
 import cutlass.cute as cute
 
+from ._helpers import SplitPart, analysis_result_of
 from ._tensor import _op_combine, _op_identity
+
+
+class Pieces:
+    """What the analysis finds about the pieces of an epilogue.
+
+    :ivar limits: The columns at which a new piece starts, empty for a single piece.
+    :ivar current: The piece whose function runs, None outside of all of them.
+    """
+
+    def __init__(self):
+        self.limits, self.current = (), None
+        self.num_statistics = [0]
+
+    def __iter__(self):
+        return iter(range(len(self.limits) + 1))
+
+    def analyze(self, limits, functions, group_ops):
+        """Run every function over dummies and return their common dummy."""
+        limits = tuple(limits)
+        if not all(isinstance(limit, int) for limit in limits) or any(
+            low >= high for low, high in zip((0, *limits), limits)
+        ):
+            raise ValueError(
+                f"piecewise() needs ascending, positive integer columns, got {limits}."
+            )
+        if not limits or len(functions) != len(limits) + 1:
+            raise ValueError(
+                f"piecewise() needs at least one column and one function more than "
+                f"columns; got {len(limits)} and {len(functions)}."
+            )
+        if self.limits:
+            raise ValueError("An epilogue may use piecewise() once.")
+        self.limits, self.num_statistics = limits, []
+        values = []
+        for self.current, function in enumerate(functions):
+            before = len(group_ops)
+            values.append(function())
+            self.num_statistics.append(len(group_ops) - before)
+        self.current = None
+        if not all(isinstance(value, SplitPart) for value in values):
+            raise ValueError(
+                "Every function of piecewise() must return a value per column."
+            )
+        return analysis_result_of(*values)
+
+    def run(self, piece, functions, group_reduce):
+        """Run the function of ``piece``.  The registers of the other pieces' statistics
+        come before and after its own."""
+        if group_reduce is None:
+            return functions[piece]()
+        group_reduce.num_calls += sum(self.num_statistics[:piece])
+        value = functions[piece]()
+        group_reduce.num_calls += sum(self.num_statistics[piece + 1 :])
+        return value
+
+    def has_column(self, piece, column):
+        """Whether ``column``, the first one of an MMA tile, belongs to ``piece``."""
+        bounds = []
+        if piece > 0:
+            bounds.append(column >= self.limits[piece - 1])
+        if piece < len(self.limits):
+            bounds.append(column < self.limits[piece])
+        return bounds[0] & bounds[1] if len(bounds) == 2 else (*bounds, True)[0]
+
+    def has_statistics(self, piece, group_ops) -> bool:
+        """Whether a tile of ``piece`` needs the statistics of its groups."""
+        others = sum(self.num_statistics) - self.num_statistics[piece]
+        return len(group_ops) > others
+
+    def refuse_inside(self, what):
+        if self.current is not None:
+            raise ValueError(f"{what} cannot run in a function of piecewise().")
 
 
 class GroupReducer:
     """``Configuration.group_reduce`` in one pass of one subtile's epilogue.
 
-    :param group: The size of a group.
     :param statistics: One register per statistic of a group that several subtiles
         hold, else None.
     :param is_first_pass: Whether this pass folds into ``statistics``.
@@ -75,7 +147,6 @@ class GroupReducer:
 
     @staticmethod
     def reset(statistics, ops):
-        """Set each register to the identity of its statistic's operator."""
         for index, op in enumerate(ops):
             statistics[index] = _op_identity(op, cutlass.Float32)
 
@@ -92,13 +163,13 @@ def check_group(group, tile_columns, subtile_columns, subtiles_m, coordinates):
     layout = coordinates.layout
     sizes, steps = cute.flatten(layout.shape), cute.flatten(layout.stride)
     modes = [(size, step) for size, step in zip(sizes, steps) if size != 1]
-    is_one_row = len(modes) == 1 and modes[0][0] == subtile_columns
-    if (
-        subtiles_m != 1
-        or not is_one_row
-        or list(modes[0][1].mode) != [1]
-        or modes[0][1].value != 1
-    ):
+    is_one_row = (
+        len(modes) == 1
+        and modes[0][0] == subtile_columns
+        and list(modes[0][1].mode) == [1]
+        and modes[0][1].value == 1
+    )
+    if subtiles_m != 1 or not is_one_row:
         raise ValueError(
             "group_reduce() needs threads that hold whole rows of a subtile: a data "
             "center GPU, an MMA tile with 128 rows per CTA, and outputs with "
@@ -128,13 +199,8 @@ def _mask_columns(flat, column, num_columns, identity):
 
 
 def _fold(value, op, group, column, num_columns):
-    """The reduction of each group's part in this thread, in ``Float32``.
-
-    :param value: The thread's adjacent columns of one row.
-    :param column: The output column of the first one.
-    :param num_columns: The output's N: columns from there on do not count.
-    :return: One number per group, or the only one of a larger group.
-    """
+    """The reduction of each group's part in this thread, in ``Float32``: one number per
+    group, or the only one of a larger group."""
     value = value.to(cutlass.Float32)
     fragment = cute.make_rmem_tensor(value.shape, cutlass.Float32)
     fragment.store(value)
@@ -144,10 +210,10 @@ def _fold(value, op, group, column, num_columns):
     results = []
     for first in range(0, size, group):
         terms = [flat[i] for i in range(first, min(first + group, size))]
-        while len(terms) > 1:  # as a tree, so that the operations overlap
-            last = terms[-1:] if len(terms) % 2 else []
-            pairs = zip(terms[0::2], terms[1::2])
-            terms = [_op_combine(op, cutlass.Float32, a, b) for a, b in pairs] + last
+        # As a tree, so that the operations overlap.  A subtile has 2^i columns.
+        while len(terms) > 1:
+            pairs = zip(terms[0::2], terms[1::2], strict=True)
+            terms = [_op_combine(op, cutlass.Float32, a, b) for a, b in pairs]
         results.append(terms[0])
     return results
 

@@ -51,28 +51,26 @@ from cutlass.utils.gemm.sm100 import transform_partitioned_tensor_layout
 import helpers.efc as common_efc
 from helpers.efc import log, trace_in_mlir
 
+from .._block_scales import BLOCK_SCALED_OUTPUTS
+
 
 def check_strides(name, tensor, tile_modes=(0, 1), transport="TMA", unit=16):
-    """Check that TMA, or cp.async with copies of ``unit`` bytes, can address every element
-    of ``tensor``.
+    """Check that TMA, or cp.async with copies of ``unit`` bytes, can address every
+    element of ``tensor``.  TMA silently drops the remainder of a wrong stride.
 
-    TMA moves runs of adjacent elements and takes the other strides in units of
-    16 bytes, silently dropping the remainder, so any other layout would be read
-    or written at the wrong addresses.  cp.async needs aligned addresses.
-
-    :param tile_modes: The modes of ``tensor`` that the output tile spans, so
-        along which TMA can move runs.
+    :param tile_modes: The modes of ``tensor`` that the output tile spans.
     :raises ValueError: If the tensor is not contiguous along exactly one of
         them, or its address or another stride is not a multiple of ``unit`` bytes.
     """
     shape, bits = tuple(tensor.shape), tensor.element_type.width
     contiguous = [mode for mode in tile_modes if tensor.stride[mode] == 1]
-    # With stride 1 along both, one has extent 1.  The kernel's layout tells which one is
-    # contiguous, and it may be the wrong one.
+    # With stride 1 along both, one has extent 1.  The kernel's layout tells which one
+    # is contiguous, and it may be the wrong one.
     if not contiguous or len(contiguous) > 1 and max(shape[m] for m in contiguous) > 1:
         raise ValueError(
-            f"{transport} needs tensor '{name}' to be contiguous along one mode of the tile, "
-            f"but its shape is {shape} and its strides are {tuple(tensor.stride)}."
+            f"{transport} needs tensor '{name}' to be contiguous along one mode of the "
+            f"tile, but its shape is {shape} and its strides are "
+            f"{tuple(tensor.stride)}."
         )
     if tensor.data_ptr % unit != 0:
         raise ValueError(
@@ -82,17 +80,13 @@ def check_strides(name, tensor, tile_modes=(0, 1), transport="TMA", unit=16):
         # The stride of a mode of extent 1 is never used.
         if mode != contiguous[0] and extent > 1 and stride * bits % (8 * unit) != 0:
             raise ValueError(
-                f"{transport} needs strides of a multiple of {unit} bytes, but tensor '{name}' "
-                f"of shape {shape} has one of {stride * bits / 8:g} bytes."
+                f"{transport} needs strides of a multiple of {unit} bytes, but tensor "
+                f"'{name}' of shape {shape} has one of {stride * bits / 8:g} bytes."
             )
 
 
 def check_scale_buffer(name, scales):
-    """Check that a buffer of scale factors has no gaps and an address TMA can use.  The
-    kernel ignores its shape.
-
-    :raises ValueError: If it does not.
-    """
+    """Check that a buffer of scale factors has no gaps and an address TMA can use."""
     size = 1
     modes = [(s, e) for e, s in zip(scales.shape, scales.stride) if e > 1]
     for stride, extent in sorted(modes):
@@ -105,24 +99,37 @@ def check_scale_buffer(name, scales):
         )
 
 
-def check_shapes(parameter_attributes, supplemental, shape_mnl):
-    """Check that every tensor of the epilogue has the extents that it is accessed with.
+def check_tensors(parameter_attributes, supplemental, shape_mnl, repeat_columns):
+    """Check that every tensor of the epilogue has the extents and strides that it is
+    accessed with.
 
     :param supplemental: The epilogue's arguments by name.
     :param shape_mnl: The shape of the GEMM's output.
-    :raises ValueError: If an extent of a tensor differs.
+    :param repeat_columns: The extent along N of a matrix loaded with ``repeat=True``
+        is a multiple of this.
+    :raises ValueError: If one has not.
     """
+    rows, columns, batches = shape_mnl
     for name, attributes in parameter_attributes.items():
-        source_name = attributes.mapped_source or name
-        is_accessed = attributes.is_read or attributes.is_written
-        if not is_accessed or attributes.scales_of is not None:
+        if attributes.scales_of is not None:
+            output_name = attributes.scales_of
+            num_parts = parameter_attributes[output_name].accum_split_parts or 1
+            check_block_scales(
+                name,
+                supplemental[name],
+                output_name,
+                supplemental[output_name],
+                (rows, columns // num_parts, batches),
+            )
+        if not (attributes.is_read or attributes.is_written):
             continue
-        shape = tuple(supplemental[source_name].shape)
+        source_name = attributes.mapped_source or name
+        source = supplemental[source_name]
+        shape = tuple(source.shape)
         if attributes.degenerate_to_scalar:
             if math.prod(shape) != 1:
                 raise ValueError(f"{source_name!r} of shape {shape} needs one element.")
             continue
-        rows, columns, batches = shape_mnl
         extents = (rows, columns // (attributes.accum_split_parts or 1), batches)
         modes = attributes.source_mode_map or (0, 1, 2)
         if len(shape) <= max(mode for mode in modes if mode is not True):
@@ -136,21 +143,34 @@ def check_shapes(parameter_attributes, supplemental, shape_mnl):
                     f"{extents[output_mode]} in mode {mode}, for an output "
                     f"{shape_mnl}."
                 )
+        if attributes.repeat:
+            period = shape[modes[1]]
+            unit = repeat_columns if attributes.kept_tile_axis is None else 1
+            if period < 1 or period % unit != 0:
+                raise ValueError(
+                    f"Table {source_name!r} repeats every {period} columns, but this "
+                    f"tile loads {unit} columns at a time: the period must be a "
+                    f"multiple of that."
+                )
+        if attributes.is_staged:
+            tile_modes = [mode for mode in modes[:2] if mode is not True]
+            unit = (attributes.num_bits_per_copy or 128) // 8
+            transport = attributes.transport.name
+            check_strides(source_name, source, tile_modes, transport, unit)
 
 
 def check_block_scales(name, scales, output_name, output, shape_mnl):
     """Check that the epilogue can write the block scales of ``output`` to ``scales``.
 
-    :param shape_mnl: The shape of the output.
     :raises ValueError: If the output's type or N cannot have block scales, or
         the buffer has another type or size.
     """
-    if output.element_type not in common_efc.BLOCK_SCALED_OUTPUTS:
+    if output.element_type not in BLOCK_SCALED_OUTPUTS:
         raise ValueError(
             f"{output_name} has block scales, so it must be fp4 (NVFP4) or fp8 e4m3 "
             f"(MXFP8); got {output.element_type}."
         )
-    dtype, block_size, _ = common_efc.BLOCK_SCALED_OUTPUTS[output.element_type]
+    dtype, block_size, _ = BLOCK_SCALED_OUTPUTS[output.element_type]
     rows, columns, batch = shape_mnl
     if output.stride[1] != 1 or columns % block_size != 0:
         raise ValueError(
@@ -169,7 +189,7 @@ def check_block_scales(name, scales, output_name, output, shape_mnl):
 
 class CompiledGemm:
     """A compiled EFC kernel that checks its arguments on every call, since one
-    kernel serves many sizes.  Everything else is the compiled kernel's own."""
+    kernel serves many sizes."""
 
     def __init__(self, kernel, check_arguments):
         self._kernel = kernel
@@ -319,14 +339,9 @@ class _DenseGemmEFCKernelBase(common_efc.EFC.Kernel):
         self.tCcC = self.partition_output_tile(cC_mnl)
 
     def partition_tile_buffer(self, smem_buffer, axis, thr_copy_t2r, epi_tile):
-        """Partition a per-CTA SMEM buffer that holds one element per
-        coordinate of ``axis`` of the output tile like the accumulator.
+        """Partition a per-CTA SMEM buffer of ``mma_tiler[axis]`` elements like the
+        accumulator, viewed as the whole tile with stride 0 along the other axis.
 
-        The buffer is viewed as the whole tile, with stride 0 along the other
-        axis, so every fragment position that shares a coordinate of ``axis``
-        aliases one element.
-
-        :param smem_buffer: The buffer, ``mma_tiler[axis]`` elements.
         :param axis: The output mode it varies along, 0 for M or 1 for N.
         :return: The ``(T2R, T2R_M, T2R_N, (EPI_M, EPI_N))`` partition.
         """
@@ -614,7 +629,7 @@ class _DenseGemmEFCKernelBase(common_efc.EFC.Kernel):
         for tensor_name in self.tTR_sC_tile:
             attributes = self.efc.parameter_attributes[tensor_name]
             view = self.parameter[f"{tensor_name}_gmem_tensor_read"]
-            extent = self.operation.tile_buffer_extent(attributes)
+            extent = self.operation.mma_tiler[attributes.kept_tile_axis]
             if attributes.repeat:
                 _, tile_n, batch = mma_tile_coord_mnl
                 vector, valid = view[(0, None, batch)], view.shape[1]
@@ -658,7 +673,7 @@ class _DenseGemmEFCKernelBase(common_efc.EFC.Kernel):
                 # destination's dtype (see ``Tensor.reduce``).
                 self.parameter[tensor_name].element_type,
                 self.smem_tile[tensor_name],
-                self.operation.tile_buffer_extent(attributes),
+                self.operation.mma_tiler[attributes.kept_tile_axis],
                 barrier,
                 len(epi_warp_id),
                 epi_warp_id[0],
@@ -697,7 +712,7 @@ class _DenseGemmEFCKernelBase(common_efc.EFC.Kernel):
                 self.smem_tile[tensor_name],
                 vector,
                 valid,
-                self.operation.tile_buffer_extent(attributes),
+                self.operation.mma_tiler[attributes.kept_tile_axis],
                 barrier,
                 len(epi_warp_id),
                 epi_warp_id[0],
@@ -834,35 +849,6 @@ class _DenseGemmEFCKernelBase(common_efc.EFC.Kernel):
         )[(None, None, None, epilogue_context.subtile_idx)]
         coordinates = self.retile_t2r_fragment(coordinates)
         return cutlass.cute.group_modes(coordinates, 0, cutlass.cute.rank(coordinates))
-
-    def store_block_scales(
-        self, epilogue_context, tensor_name, value, scales_name, norm_constant
-    ):
-        """Write the block scales of ``value``, which the epilogue stores to
-        ``tensor_name``, and return ``value`` divided by them."""
-        partition = self.block_partitions[tensor_name]
-        rows, columns, batches = self.output_shape_mnl
-        # This subtile's output stage is free until the codes are stored to it.
-        stage = self.smem_written[tensor_name][(None, None, epilogue_context.d_buffer)]
-        scratch = cutlass.cute.make_tensor(
-            cutlass.cute.recast_ptr(stage.iterator, dtype=cutlass.Float32),
-            cutlass.cute.make_layout(
-                cutlass.cute.size_in_bytes(stage.element_type, stage.layout) // 4
-            ),
-        )
-        return common_efc.store_scales(
-            value,
-            self.parameter[scales_name],
-            norm_constant,
-            self.efc.jit.tensor_dtype[tensor_name],
-            partition,
-            self.subtile_coordinates(epilogue_context),
-            (rows, columns // partition.num_parts, batches),
-            self.epi_tidx,
-            32 * len(self.operation.epilogue_warp_id),
-            scratch,
-            epilogue_context.reduce_barrier,
-        )
 
     @staticmethod
     def split_vectors(fragment, vector_elements):

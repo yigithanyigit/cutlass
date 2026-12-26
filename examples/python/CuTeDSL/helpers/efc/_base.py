@@ -59,8 +59,8 @@ import typing
 
 import cutlass
 
-from . import _piecewise, _repeat
 from ._configuration import Configuration
+from ._group import Pieces
 from ._helpers import (
     NEWLINE_AND_TAB,
     TAB,
@@ -332,10 +332,9 @@ class JIT(VariadicParameters):
             log(f"{TAB}source_mode_map {attributes.source_mode_map}")
             self.efc.jit.remapped_tensors[tensor_name] = remap_modes(
                 source=self.efc.jit.parameter[attributes.mapped_source],
-                target_shape=_repeat.view_shape(
+                target_shape=attributes.view_shape(
                     self.efc.output_shape,
                     self.efc.jit.parameter[attributes.mapped_source],
-                    attributes,
                 ),
                 source_mode_map=attributes.source_mode_map,
                 info_tensor_name=tensor_name,
@@ -652,9 +651,8 @@ class EFC(typing.Generic[JITT, KernelT]):
         self.group_size = None
         self.group_ops = []
         self.is_group_value_late = False
-        self.pieces = _piecewise.Pieces()
-        # The epilogue uses the output columns of its elements.
-        self.needs_coordinates = False
+        self.pieces = Pieces()
+        self.needs_coordinates = False  # set by ``Configuration.column_index``
         self.analyze_epilogue(epilogue_function_configuration)
 
     def analyze_epilogue(self, epilogue_function_configuration):
@@ -708,15 +706,27 @@ class EFC(typing.Generic[JITT, KernelT]):
         log(
             f"tensor attributes = {NEWLINE_AND_TAB}{NEWLINE_AND_TAB.join([name + ':' + TAB + str(attributes) for name, attributes in self.parameter_attributes.items()])}"
         )
+        repeated = {
+            attributes.mapped_source or name
+            for name, attributes in self.parameter_attributes.items()
+            if attributes.repeat
+        }
         for name, attributes in self.parameter_attributes.items():
-            source = self.parameter_attributes[attributes.mapped_source or name]
+            source_name = attributes.mapped_source or name
+            source = self.parameter_attributes[source_name]
             if source.scales_of is not None and (
                 attributes.is_read or attributes.is_written or not source.is_tensor
             ):
                 raise ValueError(
-                    f"Parameter '{attributes.mapped_source or name}' receives block "
-                    f"scales: it must be a tensor that the epilogue does not use for "
-                    f"anything else."
+                    f"Parameter '{source_name}' receives block scales: it must be a "
+                    f"tensor that the epilogue does not use for anything else."
+                )
+            if source_name in repeated and (
+                attributes.is_written or (attributes.is_read and not attributes.repeat)
+            ):
+                raise ValueError(
+                    f"Tensor {source_name!r} is loaded with repeat=True, so every "
+                    f"access to it must be such a load."
                 )
         # Keep track of all the epilogue tensor use cases per name:
         self.used_tensor_names = []
@@ -738,26 +748,6 @@ class EFC(typing.Generic[JITT, KernelT]):
         log(f"{TAB}{self.read_tensor_names = }")
         log(f"{TAB}{self.written_tensor_names = }")
         log(f"{TAB}{self.remapped_tensor_names = }")
-        self.repeated_tables = _repeat.find_tables(self.parameter_attributes)
-        # The epilogue parameters that TMA or cp.async move,
-        # and the modes of each that map to M and N of the output tile.
-        self.staged_tile_modes = {
-            (
-                attributes.mapped_source or name,
-                tuple(
-                    m
-                    for m in (attributes.source_mode_map or (0, 1))[:2]
-                    if m is not True
-                ),
-                attributes.transport.name,
-                (attributes.num_bits_per_copy or 128) // 8,
-            )
-            for name, attributes in self.parameter_attributes.items()
-            if name in self.used_tensor_names
-            and attributes.transport in (Transport.TMA, Transport.ASYNC_GMEM_LOAD)
-            and attributes.reduce_op is None
-            and not attributes.degenerate_to_scalar
-        }
 
         # Validate reduce destinations: each one must resolve to a
         # single-element source tensor.  The user-facing API already

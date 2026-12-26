@@ -27,14 +27,7 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-"""Dense GEMM EFC operation for SM120 (RTX PRO Blackwell).
-
-Internal layout:
-
-  _operation -- ``DenseGemmEFCSm120`` and ``DenseGemmEFCBlockScaledSm120``: the
-                SM100 operations' host side and epilogue around a ping-pong
-                kernel with warp-level MMAs.
-"""
+"""Dense GEMM EFC operations for SM120 (RTX PRO Blackwell)."""
 
 from ._operation import DenseGemmEFCBlockScaledSm120, DenseGemmEFCSm120
 

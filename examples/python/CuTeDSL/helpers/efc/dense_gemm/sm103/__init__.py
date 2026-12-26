@@ -26,15 +26,7 @@
 # OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 # OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-"""Dense GEMM EFC operation for SM103 (Blackwell Ultra).
-
-Internal layout:
-
-  _operation -- ``DenseGemmEFCBlockScaledSm103``, the SM100 block-scaled operation with
-                the K=96 instruction for NVFP4.
-
-SM103 runs the SM100 operations as they are.
-"""
+"""Dense GEMM EFC operation for SM103 (Blackwell Ultra), which also runs SM100's."""
 
 from ._operation import DenseGemmEFCBlockScaledSm103
 

@@ -626,21 +626,21 @@ Update this list together with the code.
 | A/B stage (and SFA/SFB) in SMEM | TMA -> MMA warp | `ab_consumer` full barrier, which counts the bytes | `handle.release()`, a `tcgen05.commit`: it arrives only after the tensor core has finished the copies and multiplies issued before it |
 | Scale slots past K in SMEM | MMA warp zeroes -> `tcgen05.cp` | all 32 lanes store, fence to the async proxy, then `sync_warp()`; one lane issues the copy | with their A/B stage, which this CTA pair owns: its full barrier covers both CTAs' loads |
 | SFA/SFB in TMEM | `tcgen05.cp` -> `tcgen05.mma` | one thread issues both and the tensor core runs them in order | the same order: the next K tile's copy follows this tile's multiply |
-| Accumulator stage in TMEM | MMA -> epilogue warps | `acc_pipeline.consumer_wait`, after a `tcgen05.commit` | every epilogue thread runs `fence_view_async_tmem_load()`, then joins `epilogue_sync_barrier`; then one lane per warp arrives in `consumer_release`. With a two-CTA MMA the arrive and its wait are those of `_paired.py` |
+| Accumulator stage in TMEM | MMA -> epilogue warps | `acc_pipeline.consumer_wait`, after a `tcgen05.commit` | every epilogue thread runs `fence_view_async_tmem_load()`, then joins `epilogue_sync_barrier`; then one lane per warp arrives in `consumer_release`. With a two-CTA MMA the arrive and its wait are those of `sm100/_helpers.py` |
 | Accumulator registers | `tcgen05.ld` -> epilogue | `fence_view_async_tmem_load()`: the load is asynchronous | the next subtile's load, after the epilogue |
 | Staged read in SMEM | load warp (TMA, `cp.async`) -> epilogue warps | `c_pipeline.consumer_wait`, which counts the TMA bytes and one arrival per `cp.async` thread | `sync_warp()`, then `consumer_release`: one lane arrives for its warp, so every lane must have finished its loads |
 | Vectors of one tile in SMEM | all epilogue warps copy -> all epilogue warps | the barrier that ends `load_tile_vectors` | the barrier at the end of the tile's last subtile, before the next tile's copy |
 | Written stage in SMEM | epilogue warps -> TMA | fence to the async proxy, then `epilogue_sync_barrier`; one warp issues the store | `d_pipeline.producer_acquire` waits until at most `num_d_stage - 1` stores are pending, then a second barrier lets the other warps go on |
 | Scalar reduce slots in SMEM | lane 0 of each warp -> warp 0 | a barrier inside `reduce` | the barrier at the end of the subtile, or an extra one before a second `reduce` on the same destination in one subtile |
 | Kept-axis fold buffer in SMEM | atomics -> flush | the barrier that starts the flush | the barrier that ends the flush; the next tile's `reduce_smem_init` clears the buffer and ends with a barrier too |
-| Accumulator allocation in TMEM | - | - | `tmem.free`: every epilogue warp has waited for the MMA warp's last tile and joined `epilogue_sync_barrier`; with a two-CTA MMA, `_paired.free_tmem` also waits for the peer CTA on `tmem_dealloc_mbar` |
+| Accumulator allocation in TMEM | - | - | `tmem.free`: every epilogue warp has waited for the MMA warp's last tile and joined `epilogue_sync_barrier`; with a two-CTA MMA, `_helpers.free_tmem` also waits for the peer CTA on `tmem_dealloc_mbar` |
 
 Each pipeline's producer also drains it before its warp exits: `producer_tail`, or
-`_paired.drain` for the accumulator of a two-CTA MMA.
+`_helpers.drain` for the accumulator of a two-CTA MMA.
 
 With a two-CTA MMA, one CTA frees TMEM that the other one read.  PTX scopes an arrive and
 its wait to one CTA unless told otherwise, even if the barrier is in another CTA, and so
-do the pipelines and `TmemAllocator.free`.  `sm100/_paired.py` gives both cluster scope and
+do the pipelines and `TmemAllocator.free`.  `sm100/_helpers.py` gives both cluster scope and
 puts `tcgen05.fence` around them, with a `sync_warp()` where one lane signals for its warp.
 No launch shows the difference: the evidence is the PTX, which a test checks.  The tensor
 core's own signals (`tcgen05.commit`) name every CTA they reach, so they need only the
@@ -1616,7 +1616,7 @@ keeps its own extent along N, and nothing else in the pipeline knows about the r
 
 - A vector goes through the tile vectors' buffer.  Slot `i` of the tile's buffer takes element
   `(first column + i) % P`, so any `P` is legal.
-- A matrix goes through TMA, one copy per subtile.  `_repeat.rebase` moves the start of the view
+- A matrix goes through TMA, one copy per subtile.  `repeated_subtile` moves the start of the view
   back by whole periods, `floor(n / P) * P` for the subtile's first column `n`.  The unchanged
   partitions then address the right columns.
 
@@ -2162,7 +2162,7 @@ section 5.
 
 | Data | Writer -> reader | Read after | Reused or released after |
 |------|------------------|------------|--------------------------|
-| A/B stage (and SFA/SFB) in SMEM | TMA -> the group whose turn it is | `ab_pipeline.consumer_wait`, which counts the bytes | `sync_warp()`, then `consumer_release`: one lane arrives for its warp |
+| A/B stage (and SFA/SFB) in SMEM | TMA -> the group whose turn it is | `ab_pipeline.consumer_wait`, which counts the bytes | `fence_acq_rel_cta()` in every lane, `sync_warp()`, then `consumer_release`: one lane arrives for its warp.  Without the fence another lane's `ldmatrix` can still read the stage while TMA fills it again |
 | Scale slots past K in SMEM | first warp of the group zeroes -> the group | the group's barrier | with their A/B stage |
 | Accumulator | registers of one thread | - | - |
 | Staged read in SMEM | load warp -> the group whose turn it is | as in section 5 | as in section 5 |
@@ -2238,9 +2238,7 @@ and example files under
 | `_helpers.py` | Leaf utility module (no sibling imports): logging (`log`, `if_debug`, `if_info`, `mark_mlir`, `trace_in_mlir`), naming (`create_named_epilogue`, `NEWLINE_AND_TAB`, `TAB`, `ACTIVATION_FUNCTIONS`), element-wise CuTe helpers (`maximum`, `minimum`), and the `accum_split` support (`check_accum_split_fragment`, `accum_split_across_lanes`, `extend_split_n`, `narrow_epi_tile_n`, `SplitPart`, `analysis_result_of`, `split_factor_of`) |
 | `_phase.py` | The `Phase` enum (`ParameterAnalysis` / `ThreadOperation` / `PyTorchEvaluation`), exposed on the `EFC` class as `EFC.Phase` via a class-body `ClassVar` alias |
 | `_remap.py` | Tensor mode-remapping helpers (CuTe and PyTorch) used by both phases |
-| `_repeat.py` | Tables that repeat along N: shape of the view, checks, and the shift of the view by whole periods |
-| `_group.py` | Statistics of groups of columns: checks, the fold, and the state between the two passes |
-| `_piecewise.py` | Ranges of columns with their own function: checks, and which piece loads, has statistics and holds a tile |
+| `_group.py` | Statistics of groups of columns, and ranges of columns with their own function: checks, folds, and which piece holds a tile |
 | `_tensor.py` | `Tensor` proxy with `.load()` / `.store()` / `.reduce()` / `.remap_modes[...]`, the `_RemapModesAccessor` subscript helper, the `_ensure_no_reduce_read_conflict` invariant called from both `load()` and `reduce()`, and the `_emit_warpgroup_reduce` `@cute.jit` skeleton (plus the four `_op_*` Python helpers it consults for per-op identity / warp-reduce / cross-warp combine / final atomic) that emits the cross-warp fold for scalar reductions, and `_emit_axis_reduce` that emits the per-element atomic scatter for kept-axis (row / column) reductions; exposed as `EFC.Tensor` / `EFC._RemapModesAccessor` via class-body `ClassVar` aliases |
 | `_configuration.py` | `Configuration`: phase-specialized epilogue dispatcher, `accum()`, `accum_split()` with its in-thread re-view and cross-lane gather, `gated()` and the `swiglu` / `geglu` / `reglu` shorthands, built-in activation functions, `__getattr__` chameleon dispatch; exposed as `EFC.Configuration` via a class-body `ClassVar` alias |
 | `_base.py` | Core framework: `VariadicParameters`, `JIT` / `Kernel` companion base classes, `_OperationProtocol`, the outer `EFC` class. `EFC.Phase` / `EFC.Tensor` / `EFC._RemapModesAccessor` / `EFC.Configuration` / `EFC.JIT` / `EFC.Kernel` are class-body `ClassVar` aliases reachable through normal class-attribute lookup |

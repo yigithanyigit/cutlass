@@ -201,12 +201,10 @@ class DenseGemmEFCBlockScaled(DenseGemmEFC):
 
     def check_valid_scale_factors(self, a, b, sfa, sfb):
         """Check that each scale-factor buffer has the operands' scale dtype
-        and holds the canonical, atom-padded element count of its operand
-        (``(M, K, L)`` for SFA, ``(N, K, L)`` for SFB).  The kernel reads that
-        whole extent through TMA, so a short buffer would be read out of
-        bounds silently.
+        and holds the canonical, atom-padded element count of its operand,
+        which the kernel reads whole through TMA.
 
-        :raises ValueError: If any of these does not hold.
+        :raises ValueError: If one does not.
         """
         sf_dtype, sf_vec_size = self._scale_format(a.element_type, b.element_type)
         for name, operand, sf in (("SFA", a, sfa), ("SFB", b, sfb)):
@@ -223,7 +221,8 @@ class DenseGemmEFCBlockScaled(DenseGemmEFC):
                 raise ValueError(
                     f"Scale factor {name} must hold {expected} elements for a "
                     f"({mn}, {k}, {batch}) operand with {sf_vec_size}-element "
-                    f"scale vectors (whole 128x4 scale-factor atoms); got {actual} (shape {tuple(sf.shape)})."
+                    f"scale vectors (whole 128x4 scale-factor atoms); got {actual} "
+                    f"(shape {tuple(sf.shape)})."
                 )
 
     def check_implementable(self, a, b, d, sfa=None, sfb=None):

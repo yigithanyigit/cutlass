@@ -457,8 +457,8 @@ def narrow_epi_tile_n(epi_tile, num_parts: int):
 
 
 class SplitPart:
-    """A ParameterAnalysis dummy for a value that varies over the output, with its width:
-    ``1 / num_parts`` of the accumulator's columns, so 1 for a value of full width.
+    """A ParameterAnalysis dummy for a value that varies over the output, ``1 /
+    num_parts`` of the accumulator's columns wide.
 
     That phase evaluates the epilogue over dummy values to discover
     structure -- which tensors are read, which are written.  Propagating
@@ -501,10 +501,8 @@ class SplitPart:
 
 def _install_split_part_operators():
     """Give ``SplitPart`` the operators an epilogue body applies to a part."""
-    for name in ("add", "sub", "mul", "truediv", "floordiv", "mod", "pow"):
-        setattr(SplitPart, f"__{name}__", SplitPart.combined_with)
-        setattr(SplitPart, f"__r{name}__", SplitPart.combined_with)
-    for name in ("and", "or", "xor"):
+    arithmetic = ("add", "sub", "mul", "truediv", "floordiv", "mod", "pow")
+    for name in (*arithmetic, "and", "or", "xor"):
         setattr(SplitPart, f"__{name}__", SplitPart.combined_with)
         setattr(SplitPart, f"__r{name}__", SplitPart.combined_with)
     for name in ("lt", "le", "gt", "ge", "eq", "ne"):
